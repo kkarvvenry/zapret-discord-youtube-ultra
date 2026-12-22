@@ -1,0 +1,950 @@
+﻿<#
+===============================================================================
+  ZAPRET ULTRA - control center on top of zapret-discord-youtube 2.0.0
+  Engine: bin\winws2.exe + lua\zapret-antidpi.lua (WinDivert)
+  Features: strategy installer with backup, live target probes, autopilot,
+            self-healing watchdog, diagnostics, Happ/xray coexistence, rollback.
+  Run elevated: powershell -NoProfile -ExecutionPolicy Bypass -File zapret-ultra.ps1 menu
+===============================================================================
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Position = 0)]
+    [ValidateSet('status', 'probe', 'autopilot', 'install', 'watchdog', 'watchdog-start',
+                 'watchdog-stop', 'diagnose', 'restore', 'menu', 'autostart', 'log',
+                 'happ-sync-start', 'happ-sync-stop', 'happ-sync-restore',
+                 'happ-filter-apply')]
+    [string]$Command = 'menu',
+    [string]$Strategy,
+    [int]$Timeout = 4,
+    [int]$Retries = 1,
+    [int]$MaxStrategies = 8,
+    [int]$IntervalSec = 30,
+    [int]$ProbeEvery = 4,
+    [switch]$Hidden,
+    [switch]$NoColor
+)
+
+$ErrorActionPreference = 'Stop'
+
+# ---------------------------------------------------------------------------
+# Paths and globals
+# ---------------------------------------------------------------------------
+$UltraDir    = $PSScriptRoot
+$Root        = Split-Path -Parent $UltraDir
+$BinDir      = Join-Path $Root 'bin'
+$ListsDir    = Join-Path $Root 'lists'
+$LuaDir      = Join-Path $Root 'lua'
+$UtilsDir    = Join-Path $Root 'utils'
+$ServiceBat  = Join-Path $Root 'service.bat'
+$ExePath     = Join-Path $BinDir 'winws2.exe'
+$TargetsFile = Join-Path $UtilsDir 'targets.txt'
+$StateFile   = Join-Path $UltraDir 'state.json'
+$LogFile     = Join-Path $UltraDir 'ultra.log'
+$DiagFile    = Join-Path $UltraDir 'diagnostics.txt'
+$PidFile     = Join-Path $UltraDir 'watchdog.pid'
+$BackupDir   = Join-Path $UltraDir 'backup'
+$HappLog     = Join-Path $UtilsDir 'happ-zapret-sync.log'
+$HappWfFile  = Join-Path $ListsDir 'windivert-happ-exclude.wf'
+$ServiceName = 'zapret'
+$RegValue    = 'zapret-discord-youtube'
+$RegPath     = "HKLM\System\CurrentControlSet\Services\$ServiceName"
+
+foreach ($dir in @($UltraDir, $BackupDir)) {
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
+}
+
+$script:Hidden = [bool]$Hidden
+$script:NoColor = [bool]$NoColor
+
+# ---------------------------------------------------------------------------
+# Logging / console helpers
+# ---------------------------------------------------------------------------
+function Write-UltraLog {
+    param([string]$Message)
+    try {
+        if ((Test-Path -LiteralPath $LogFile) -and ((Get-Item -LiteralPath $LogFile).Length -gt 1048576)) {
+            Move-Item -LiteralPath $LogFile -Destination ($LogFile + '.old') -Force -ErrorAction SilentlyContinue
+        }
+        $line = '[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message
+        Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8 -ErrorAction SilentlyContinue
+    } catch { }
+}
+
+function Out-Console {
+    param([string]$Text, [string]$Color = 'Gray')
+    if ($script:Hidden) { return }
+    if ($script:NoColor) { Write-Output $Text } else { Write-Host $Text -ForegroundColor $Color }
+}
+function Info([string]$t) { Out-Console $t 'Cyan';    Write-UltraLog $t }
+function Ok([string]$t)   { Out-Console $t 'Green';   Write-UltraLog $t }
+function Warn([string]$t) { Out-Console $t 'Yellow';  Write-UltraLog "[WARN] $t" }
+function Err([string]$t)  { Out-Console $t 'Red';     Write-UltraLog "[ERROR] $t" }
+
+function Enter-UltraLock {
+    $lock = Join-Path $UltraDir '.ultra-lock'
+    for ($i = 0; $i -lt 30; $i++) {
+        if (-not (Test-Path -LiteralPath $lock)) { break }
+        $age = ((Get-Date) - (Get-Item -LiteralPath $lock).LastWriteTime).TotalSeconds
+        if ($age -gt 180) { Remove-Item -LiteralPath $lock -Force -ErrorAction SilentlyContinue; break }
+        Start-Sleep -Milliseconds 500
+    }
+    Set-Content -LiteralPath $lock -Value "$PID $(Get-Date -Format o)" -Encoding ASCII
+}
+function Exit-UltraLock {
+    Remove-Item -LiteralPath (Join-Path $UltraDir '.ultra-lock') -Force -ErrorAction SilentlyContinue
+}
+
+function Assert-Admin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $pr = New-Object Security.Principal.WindowsPrincipal($id)
+    if (-not $pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        Err 'Нужны права администратора. Перезапускаю с повышением прав...'
+        $argsList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", '-Command', $Command)
+        if ($Strategy) { $argsList += @('-Strategy', "`"$Strategy`"") }
+        Start-Process -FilePath 'powershell.exe' -ArgumentList $argsList -Verb RunAs
+        exit 1
+    }
+}
+
+# ---------------------------------------------------------------------------
+# State helpers
+# ---------------------------------------------------------------------------
+function Get-State {
+    if (Test-Path -LiteralPath $StateFile) {
+        try { return (Get-Content -LiteralPath $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { return $null }
+    }
+    return $null
+}
+function Save-State {
+    param($Data)
+    $Data | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $StateFile -Encoding UTF8
+}
+
+function Get-StrategyList {
+    $files = Get-ChildItem -LiteralPath $Root -Filter '*.bat' -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -notlike 'service*' }
+    # Priority: custom ULTRA strategies first, then newest ALT, FAKE TLS AUTO, EXP, base
+    $rank = {
+        param($f)
+        $n = $f.Name
+        if ($n -like 'ULTRA (Adaptive)*') { return 0 }
+        if ($n -like 'ULTRA (Max)*')      { return 1 }
+        if ($n -like '*ALT1*')            { return 10 + ([int]($n -replace '\D', '')) }
+        if ($n -like '*FAKE TLS AUTO*')   { return 40 }
+        if ($n -like '*EXP*')             { return 45 }
+        if ($n -like '*ALT*')             { return 50 }
+        if ($n -like '*SIMPLE FAKE*')     { return 60 }
+        return 100
+    }
+    return @($files | Sort-Object -Property $rank, Name)
+}
+
+function Resolve-Strategy {
+    param([string]$Name)
+    if (-not $Name) { return $null }
+    $clean = $Name -replace '\.bat$', ''
+    $candidates = @(Get-ChildItem -LiteralPath $Root -Filter '*.bat' -File |
+        Where-Object { $_.BaseName -ieq $clean -or $_.Name -ieq $Name })
+    if ($candidates.Count -eq 0) {
+        $candidates = @(Get-ChildItem -LiteralPath $Root -Filter '*.bat' -File |
+            Where-Object { $_.BaseName -like "*$clean*" -and $_.Name -notlike 'service*' })
+    }
+    if ($candidates.Count -eq 0) { throw "Стратегия '$Name' не найдена в $Root" }
+    return $candidates[0]
+}
+
+function Get-ZapretStatus {
+    $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    $wd  = Get-Service -Name 'WinDivert' -ErrorAction SilentlyContinue
+    $procs = @(Get-CimInstance Win32_Process -Filter "Name='winws2.exe' OR Name='winws.exe'" -ErrorAction SilentlyContinue)
+    $strategy = ''
+    try {
+        $strategy = (reg query $RegPath /v $RegValue 2>$null | Select-String -Pattern 'REG_SZ\s+(.+)$').Matches[0].Groups[1].Value
+    } catch { }
+    $binPath = ''
+    try {
+        $qc = & sc.exe qc $ServiceName 2>$null | Out-String
+        if ($qc -match '(?m)^\s*BINARY_PATH_NAME\s*:\s*(.+)$') { $binPath = $Matches[1].Trim() }
+    } catch { }
+    $happ = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -like '*happ-zapret-sync.ps1*' })
+    $ultraHappPid = Get-Content -LiteralPath $HappPidFile -ErrorAction SilentlyContinue
+    $ultraHapp = $false
+    if ($ultraHappPid) { $ultraHapp = [bool](Get-Process -Id ([int]$ultraHappPid) -ErrorAction SilentlyContinue) }
+    return [PSCustomObject]@{
+        ServiceStatus = if ($svc) { $svc.Status.ToString() } else { 'NOT_INSTALLED' }
+        WinDivert     = if ($wd)  { $wd.Status.ToString() }  else { 'NOT_INSTALLED' }
+        WinwsCount    = $procs.Count
+        WinwsPids     = ($procs | ForEach-Object { $_.ProcessId }) -join ','
+        Strategy      = $strategy
+        BinPath       = $binPath
+        HappSync      = ($happ.Count -gt 0)
+        UltraHappSync = $ultraHapp
+        Healthy       = ($svc -and $svc.Status -eq 'Running' -and $procs.Count -ge 1)
+    }
+}
+
+function Backup-ServiceConfig {
+    param([string]$Reason)
+    $st = Get-ZapretStatus
+    $snapshot = [PSCustomObject]@{
+        Timestamp   = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+        Reason      = $Reason
+        BinPath     = $st.BinPath
+        Strategy    = $st.Strategy
+        ServiceName = $ServiceName
+        RegPath     = $RegPath
+        RegValue    = $RegValue
+    }
+    $original = Join-Path $BackupDir 'original-service.json'
+    if (-not (Test-Path -LiteralPath $original)) {
+        $snapshot | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $original -Encoding UTF8
+        Info "Сохранён исходный конфиг сервиса -> $original"
+    }
+    $stamp = (Get-Date).ToString('yyyyMMdd-HHmmss')
+    $snapshot | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $BackupDir "service-$stamp.json") -Encoding UTF8
+    return $snapshot
+}
+
+# ---------------------------------------------------------------------------
+# Strategy environment + .bat argument parsing (parity with stock service.bat)
+# ---------------------------------------------------------------------------
+function Get-ServiceEnv {
+    $cmdLine = 'chcp 65001 >nul & call "' + $ServiceBat + '" load_game_filter >nul 2>&1 & call "' +
+               $ServiceBat + '" load_youtube_ws >nul 2>&1 & call "' + $ServiceBat +
+               '" load_user_lists >nul 2>&1 & echo __ULTRA_ENV__ & set GameFilter & set YoutubeWS'
+    $out = @(& cmd.exe /c $cmdLine 2>$null)
+    $map = @{}
+    $started = $false
+    foreach ($line in $out) {
+        if ($line -eq '__ULTRA_ENV__') { $started = $true; continue }
+        if ($started -and $line -match '^([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
+            $map[$Matches[1]] = $Matches[2]
+        }
+    }
+    if (-not $map.ContainsKey('GameFilterTCP')) { $map['GameFilterTCP'] = '12' }
+    if (-not $map.ContainsKey('GameFilterUDP')) { $map['GameFilterUDP'] = '12' }
+    if (-not $map.ContainsKey('GameFilter'))    { $map['GameFilter']    = '12' }
+    if (-not $map.ContainsKey('YoutubeWSOptions')) { $map['YoutubeWSOptions'] = '' }
+    if (-not $map.ContainsKey('YoutubeWSProfile')) { $map['YoutubeWSProfile'] = '' }
+    return $map
+}
+
+function Parse-StrategyArgs {
+    param([string]$StrategyPath, [hashtable]$EnvMap)
+    $lines = @(Get-Content -LiteralPath $StrategyPath)
+    $collecting = $false
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($raw in $lines) {
+        $line = $raw
+        if (-not $collecting) {
+            if ($line -match '(?i)^start\s+.*winws2?\.exe') {
+                $line = [regex]::Replace($line, '(?i)^.*?winws2?\.exe"?', '', 1)
+                $collecting = $true
+            } else { continue }
+        }
+        $trimmed = $line.TrimEnd()
+        $cont = $trimmed.EndsWith('^')
+        if ($cont) { $trimmed = $trimmed.Substring(0, $trimmed.Length - 1) }
+        elseif ($trimmed.Length -eq 0) { continue }
+        [void]$sb.Append(' ').Append($trimmed.Trim())
+        if (-not $cont) { break }
+    }
+    if (-not $collecting) { throw "Не удалось найти команду winws2.exe в '$StrategyPath'" }
+    $args = $sb.ToString().Trim()
+    $args = $args.Replace('%BIN%', '.\').Replace('%LISTS%', '..\lists\').Replace('%LUA%', '..\lua\')
+    $args = $args.Replace('%GameFilterTCP%', [string]$EnvMap['GameFilterTCP'])
+    $args = $args.Replace('%GameFilterUDP%', [string]$EnvMap['GameFilterUDP'])
+    $args = $args.Replace('%GameFilter%',    [string]$EnvMap['GameFilter'])
+    $args = $args.Replace('%YoutubeWSOptions%', [string]$EnvMap['YoutubeWSOptions'])
+    $args = $args.Replace('%YoutubeWSProfile%', [string]$EnvMap['YoutubeWSProfile'])
+    if ($args -match '%[A-Za-z_]+%') { Warn "Неразрешённые переменные в аргументах: $($Matches[0])" }
+    return $args
+}
+
+function Invoke-CmdScript {
+    param([string]$ScriptText, [string]$Label)
+    $tmp = Join-Path $env:TEMP ('ultra-' + [guid]::NewGuid().ToString('N') + '.bat')
+    [IO.File]::WriteAllText($tmp, $ScriptText, (New-Object System.Text.UTF8Encoding($false)))
+    try {
+        $out = & cmd.exe /c "`"$tmp`"" 2>&1 | Out-String
+        Write-UltraLog ("$Label`r`n" + $out.Trim())
+        return $out
+    } finally {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Install-Strategy {
+    param([string]$StrategyName, [switch]$Quiet)
+    $file = Resolve-Strategy $StrategyName
+    if (-not $file) { throw "Стратегия '$StrategyName' не найдена" }
+    if (-not (Test-Path -LiteralPath $ExePath)) { throw "Не найден $ExePath" }
+
+    Enter-UltraLock
+    try {
+    Backup-ServiceConfig -Reason "install:$($file.BaseName)" | Out-Null
+    $envMap = Get-ServiceEnv
+    $argsLine = Parse-StrategyArgs -StrategyPath $file.FullName -EnvMap $envMap
+    $happArg = ''
+    if (Test-Path -LiteralPath $HappWfFile) {
+        # Exclude Happ/xray node IPs at the WinDivert filter level (packets are
+        # never diverted, so a restart cannot break active VPN TLS sessions).
+        $happArg = ' --wf-raw-filter=@"..\lists\windivert-happ-exclude.wf"'
+    } else {
+        Warn 'Нет lists\windivert-happ-exclude.wf — трафик Happ не защищён на уровне WinDivert!'
+    }
+    $binPath = '"' + $ExePath + '" --chdir ' + $argsLine + $happArg
+    $escapedBinPath = $binPath.Replace('"', '\"')
+
+    # Ensure TCP timestamps enabled (needed by fakedsplit / tcp_ts)
+    & netsh.exe interface tcp set global timestamps=enabled > $null 2>&1
+
+    $created = $false
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        $bat = @(
+            '@echo off',
+            'sc stop zapret >nul 2>&1',
+            'sc delete zapret >nul 2>&1',
+            'ping -n 3 127.0.0.1 >nul',
+            ('sc create zapret binPath= "' + $escapedBinPath + '" DisplayName= "zapret" start= auto'),
+            'sc description zapret "Zapret ULTRA DPI bypass software"',
+            'sc start zapret'
+        ) -join "`r`n"
+        $out = Invoke-CmdScript -ScriptText $bat -Label "install $($file.BaseName) attempt $attempt"
+        if ($out -match 'CreateService SUCCESS') { $created = $true; break }
+        Start-Sleep -Seconds 2
+    }
+
+    & reg.exe add $RegPath /v $RegValue /t REG_SZ /d "$($file.BaseName)" /f > $null 2>&1
+
+    # Wait for winws2 to come up
+    $ready = $false
+    for ($i = 0; $i -lt 15; $i++) {
+        Start-Sleep -Milliseconds 600
+        $st = Get-ZapretStatus
+        if ($st.Healthy -and $st.Strategy -eq $file.BaseName) { $ready = $true; break }
+    }
+    if (-not $ready) {
+        Err "Стратегия '$($file.BaseName)' не поднялась. Проверьте ultra\ultra.log"
+        return $false
+    }
+    if (-not $Quiet) { Ok "Установлена стратегия: $($file.BaseName)" }
+    Write-UltraLog "Installed strategy: $($file.BaseName)"
+    return $true
+    } finally { Exit-UltraLock }
+}
+
+# ---------------------------------------------------------------------------
+# Target probing via curl.exe (same transport as stock test zapret.ps1)
+# ---------------------------------------------------------------------------
+function Get-Targets {
+    $targets = New-Object System.Collections.Generic.List[object]
+    if (Test-Path -LiteralPath $TargetsFile) {
+        foreach ($line in (Get-Content -LiteralPath $TargetsFile)) {
+            if ($line -match '^\s*([A-Za-z0-9_]+)\s*=\s*"https?://([^"]+)"') {
+                $targets.Add([PSCustomObject]@{ Name = $Matches[1]; Host = $Matches[2] })
+            }
+        }
+    }
+    if ($targets.Count -eq 0) {
+        @(
+            @{ Name='DiscordMain'; Host='discord.com' },
+            @{ Name='DiscordGateway'; Host='gateway.discord.gg' },
+            @{ Name='DiscordCDN'; Host='cdn.discordapp.com' },
+            @{ Name='YouTubeWeb'; Host='www.youtube.com' },
+            @{ Name='YouTubeShort'; Host='youtu.be' },
+            @{ Name='YouTubeImage'; Host='i.ytimg.com' },
+            @{ Name='YouTubeVideoRedirect'; Host='redirector.googlevideo.com' },
+            @{ Name='GoogleMain'; Host='www.google.com' }
+        ) | ForEach-Object { $targets.Add([PSCustomObject]$_) }
+    }
+    return $targets.ToArray()
+}
+
+$CoreTargetNames = @('DiscordMain', 'DiscordGateway', 'DiscordCDN', 'YouTubeWeb',
+                     'YouTubeShort', 'YouTubeImage', 'YouTubeVideoRedirect', 'GoogleMain')
+$WatchTargetNames = @('DiscordMain', 'DiscordGateway', 'YouTubeWeb')
+
+function Test-OneTarget {
+    param([object]$Target, [int]$TimeoutSec, [int]$Retries)
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = Join-Path $env:WINDIR 'System32\curl.exe'
+    if (-not (Test-Path -LiteralPath $psi.FileName)) { $psi.FileName = 'curl.exe' }
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $connectTimeout = [Math]::Min(2, $TimeoutSec)
+    $best = $null
+    for ($i = 0; $i -le $Retries; $i++) {
+        $psi.Arguments = '-q --noproxy * -I -s -m ' + $TimeoutSec + ' --connect-timeout ' +
+                         $connectTimeout + ' -o NUL -w "%{http_code} %{time_total}" https://' + $Target.Host
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $exited = $p.WaitForExit(($TimeoutSec + 3) * 1000)
+        if (-not $exited) {
+            try { $p.Kill() } catch { }
+            $p.WaitForExit(1000) | Out-Null
+        }
+        $stdout = if ($exited) { $p.StandardOutput.ReadToEnd().Trim() } else { '' }
+        $stderr = if ($exited) { $p.StandardError.ReadToEnd().Trim() } else { 'timeout' }
+        $exitCode = if ($exited) { $p.ExitCode } else { -1 }
+        $code = '000'
+        $ms = -1
+        if ($stdout -match '^(\d{3})\s+([\d\.]+)$') {
+            $code = $Matches[1]; $ms = [int]([double]$Matches[2] * 1000)
+        }
+        $ok = ($exited -and $exitCode -eq 0 -and $code -match '^[1-4]\d\d$')
+        $res = [PSCustomObject]@{
+            Name = $Target.Name
+            Host = $Target.Host
+            Ok   = $ok
+            Code = $code
+            Ms   = $ms
+            Exit = $exitCode
+            Note = if ($ok) { '' } else { ($stderr -split "`r?`n" | Select-Object -First 1) }
+        }
+        if ($ok) { return $res }   # fast success
+        if (-not $best -or $res.Ms -gt $best.Ms) { $best = $res }
+    }
+    return $best
+}
+
+function Invoke-Probe {
+    param([string[]]$Names, [int]$TimeoutSec = 4, [int]$Retries = 1, [switch]$Quiet)
+    $all = Get-Targets
+    if ($Names -and $Names.Count -gt 0) { $all = @($all | Where-Object { $Names -contains $_.Name }) }
+    if ($all.Count -eq 0) { throw 'Нет целей для проверки' }
+    $results = @()
+    foreach ($t in $all) {
+        $results += Test-OneTarget -Target $t -TimeoutSec $TimeoutSec -Retries $Retries
+    }
+    $passed = @($results | Where-Object { $_.Ok })
+    $avg = if ($passed.Count -gt 0) { [int](($passed | Measure-Object -Property Ms -Average).Average) } else { -1 }
+    $summary = [PSCustomObject]@{
+        Timestamp = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+        Passed    = $passed.Count
+        Total     = $results.Count
+        AvgMs     = $avg
+        Score     = [Math]::Round(100.0 * $passed.Count / $results.Count, 1)
+        Results   = $results
+    }
+    if (-not $Quiet) {
+        foreach ($r in $results) {
+            $tag = if ($r.Ok) { 'OK  ' } else { 'FAIL' }
+            $col = if ($r.Ok) { 'Green' } else { 'Red' }
+            $detail = if ($r.Ok) { ('{0,5} ms (HTTP {1})' -f $r.Ms, $r.Code) }
+                      else { ('exit={0} http={1} {2}' -f $r.Exit, $r.Code, $r.Note) }
+            Out-Console ('  [{0}] {1,-22} {2}' -f $tag, $r.Name, $detail) $col
+        }
+        $color = if ($summary.Score -ge 100) { 'Green' } elseif ($summary.Score -ge 50) { 'Yellow' } else { 'Red' }
+        Out-Console ('Итог: {0}/{1} ({2}%), средний отклик {3} ms' -f $summary.Passed, $summary.Total, $summary.Score, $summary.AvgMs) $color
+    }
+    Write-UltraLog ("Probe: {0}/{1} ({2}%), avg={3}ms" -f $summary.Passed, $summary.Total, $summary.Score, $summary.AvgMs)
+    return $summary
+}
+
+# ---------------------------------------------------------------------------
+# Autopilot: try strategies, rank by real target reachability + latency
+# ---------------------------------------------------------------------------
+function Invoke-Autopilot {
+    $all = @(Get-StrategyList)
+    if ($all.Count -eq 0) { throw 'Стратегии не найдены' }
+    $current = (Get-ZapretStatus).Strategy
+    $candidates = @()
+    if ($current) {
+        $cur = $all | Where-Object { $_.BaseName -ieq $current } | Select-Object -First 1
+        if ($cur) { $candidates += $cur }
+    }
+    foreach ($f in $all) { if ($candidates.BaseName -notcontains $f.BaseName) { $candidates += $f } }
+    $candidates = @($candidates | Select-Object -First $MaxStrategies)
+
+    if (Test-HappTunActive) {
+        Warn 'Happ TUN активен: WinDivert исключает его ifIdx, поэтому зонд измеряет VPN, а не стратегию. Для честного автопилота отключите Happ.'
+    }
+    Info "Автопилот: проверяем $($candidates.Count) стратегий по $($CoreTargetNames.Count) целям..."
+    $records = New-Object System.Collections.Generic.List[object]
+    $idx = 0
+    foreach ($f in $candidates) {
+        $idx++
+        $isCurrent = ($current -ieq $f.BaseName)
+        if (-not $isCurrent) {
+            Out-Console ("[{0}/{1}] Устанавливаю: {2}" -f $idx, $candidates.Count, $f.BaseName) 'Cyan'
+            if (-not (Install-Strategy -StrategyName $f.BaseName -Quiet)) { continue }
+            Start-Sleep -Seconds 2
+        } else {
+            Out-Console ("[{0}/{1}] Текущая: {2}" -f $idx, $candidates.Count, $f.BaseName) 'Cyan'
+        }
+        $probe = Invoke-Probe -Names $CoreTargetNames -TimeoutSec $TimeoutSec -Retries $Retries -Quiet
+        $rec = [PSCustomObject]@{
+            Strategy   = $f.BaseName
+            Passed     = $probe.Passed
+            Total      = $probe.Total
+            Score      = $probe.Score
+            AvgMs      = $probe.AvgMs
+            CheckedAt  = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+        }
+        $records.Add($rec)
+        Out-Console ('       -> {0}/{1} ({2}%), {3} ms' -f $rec.Passed, $rec.Total, $rec.Score, $rec.AvgMs) `
+                    $(if ($rec.Score -ge 100) { 'Green' } elseif ($rec.Score -ge 50) { 'Yellow' } else { 'Red' })
+    }
+    if ($records.Count -eq 0) { Err 'Ни одна стратегия не была проверена'; return $null }
+
+    $ranked = @($records | Sort-Object -Property @{Expression='Passed';Descending=$true},
+                                                 @{Expression='AvgMs';Descending=$false})
+    # Re-verify top 2 to filter out a random single-run failure
+    $finalists = @($ranked | Select-Object -First 2)
+    if ($finalists.Count -gt 1 -and $finalists[0].Passed -eq $finalists[1].Passed) {
+        Info 'Перепроверка финалистов...'
+        foreach ($fin in $finalists) {
+            if (-not (Install-Strategy -StrategyName $fin.Strategy -Quiet)) { continue }
+            Start-Sleep -Seconds 2
+            $p2 = Invoke-Probe -Names $CoreTargetNames -TimeoutSec $TimeoutSec -Retries 0 -Quiet
+            $fin.Score = $p2.Score; $fin.Passed = $p2.Passed; $fin.AvgMs = $p2.AvgMs
+            $fin.CheckedAt = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+        }
+        $ranked = @($records | Sort-Object -Property @{Expression='Passed';Descending=$true},
+                                                     @{Expression='AvgMs';Descending=$false})
+    }
+
+    $winner = $ranked[0]
+    if (-not (Install-Strategy -StrategyName $winner.Strategy -Quiet)) {
+        Err "Не удалось установить победителя '$($winner.Strategy)'"
+        return $null
+    }
+    $stateObj = [PSCustomObject]@{
+        UpdatedAt       = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+        CurrentStrategy = $winner.Strategy
+        BestScore       = $winner.Score
+        Ranking         = @($ranked | Select-Object Strategy, Passed, Total, Score, AvgMs, CheckedAt)
+    }
+    Save-State $stateObj
+    Ok "Автопилот выбрал: $($winner.Strategy) ($($winner.Passed)/$($winner.Total), $($winner.AvgMs) ms)"
+    $stateObj
+}
+
+# ---------------------------------------------------------------------------
+# Watchdog: self-healing service + health rotation
+# ---------------------------------------------------------------------------
+function Test-HappTunActive {
+    # When the Happ TUN is up, WinDivert excludes its ifIdx, so zapret does
+    # not affect traffic through the VPN. Probe failures then mean VPN/network
+    # trouble, NOT a bad desync strategy - rotating strategies would be useless.
+    @(Get-NetAdapter -ErrorAction SilentlyContinue |
+        Where-Object { $_.Status -eq 'Up' -and
+                       ($_.IfDesc -like '*Happ Tunnel*' -or $_.Name -like 'happ-xray*') }).Count -gt 0
+}
+
+function Get-HappRecentReload {
+    if (-not (Test-Path -LiteralPath $HappLog)) { return $false }
+    $item = Get-Item -LiteralPath $HappLog
+    if ($item.LastWriteTime -gt (Get-Date).AddSeconds(-20) -and
+        (Get-Content -LiteralPath $HappLog -Tail 6) -match 'Reloaded zapret') { return $true }
+    return $false
+}
+
+function Start-Watchdog {
+    $existing = Get-Content -LiteralPath $PidFile -ErrorAction SilentlyContinue
+    if ($existing) {
+        $p = Get-Process -Id ([int]$existing) -ErrorAction SilentlyContinue
+        if ($p) { Warn "Watchdog уже запущен (PID $existing)"; return }
+    }
+    $argLine = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $PSCommandPath +
+               '" -Command watchdog -Hidden -IntervalSec ' + $IntervalSec + ' -ProbeEvery ' + $ProbeEvery
+    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argLine -WindowStyle Hidden -PassThru
+    Set-Content -LiteralPath $PidFile -Value $p.Id -Encoding ASCII
+    Ok "Watchdog запущен (PID $($p.Id)), интервал $IntervalSec с"
+    Write-UltraLog "Watchdog started pid=$($p.Id)"
+}
+
+function Stop-Watchdog {
+    $existing = Get-Content -LiteralPath $PidFile -ErrorAction SilentlyContinue
+    if ($existing) {
+        $p = Get-Process -Id ([int]$existing) -ErrorAction SilentlyContinue
+        if ($p) {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+            Ok "Watchdog остановлен (PID $existing)"
+            Write-UltraLog "Watchdog stopped pid=$existing"
+        } else { Info 'Watchdog не был запущен' }
+        Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
+    } else { Info 'Watchdog не был запущен' }
+}
+
+function Run-WatchdogLoop {
+    Assert-Admin
+    Set-Content -LiteralPath $PidFile -Value $PID -Encoding ASCII
+    Info "Watchdog стартовал (PID $PID), interval=${IntervalSec}s, probeEvery=${ProbeEvery}"
+    $cycle = 0
+    $consecutiveFails = 0
+    $restartTimes = New-Object System.Collections.Generic.List[datetime]
+    while ($true) {
+        try {
+            $cycle++
+            $lock = Join-Path $UltraDir '.ultra-lock'
+            if ((Test-Path -LiteralPath $lock) -and
+                ((Get-Date) - (Get-Item -LiteralPath $lock).LastWriteTime).TotalSeconds -lt 180) {
+                Write-UltraLog ("Cycle {0} skipped: another ULTRA operation holds the lock" -f $cycle)
+                Start-Sleep -Seconds $IntervalSec
+                continue
+            }
+            $st = Get-ZapretStatus
+            $happReload = Get-HappRecentReload
+            $tunActive = Test-HappTunActive
+
+            if (-not $st.Healthy) {
+                if ($tunActive) {
+                    # Never rotate or reinstall strategies while Happ TUN is up:
+                    # the VPN is excluded at WinDivert, so service issues are not
+                    # caused by the desync strategy. Only try a plain start.
+                    Warn "zapret нездоров при активном Happ TUN, пробую только запуск сервиса..."
+                    & sc.exe start $ServiceName > $null 2>&1
+                    $restartTimes.Add((Get-Date))
+                    Start-Sleep -Seconds $IntervalSec
+                    continue
+                }
+                if ($happReload) {
+                    Warn 'Сервис перезапускается sync-скриптом Happ, пропускаю цикл'
+                } else {
+                    $recent = @($restartTimes | Where-Object { $_ -gt (Get-Date).AddMinutes(-5) }).Count
+                    if ($recent -ge 3) {
+                        Err 'Слишком много рестартов за 5 минут - пробую сменить стратегию'
+                        $restartTimes.Clear()
+                        $next = Get-NextStrategy -Current $st.Strategy
+                        if ($next) { Install-Strategy -StrategyName $next -Quiet | Out-Null }
+                    } else {
+                        Warn "zapret нездоров (service=$($st.ServiceStatus), winws=$($st.WinwsCount)), перезапускаю..."
+                        if ($st.ServiceStatus -eq 'NOT_INSTALLED') {
+                            $cur = (Get-ItemProperty -Path $RegPath -Name $RegValue -ErrorAction SilentlyContinue).$RegValue
+                            if (-not $cur) { $cur = 'general (ALT)' }
+                            Install-Strategy -StrategyName $cur -Quiet | Out-Null
+                        } else {
+                            & sc.exe start $ServiceName > $null 2>&1
+                            if (-not (Get-ZapretStatus).Healthy) {
+                                & sc.exe stop $ServiceName > $null 2>&1
+                                Start-Sleep -Seconds 2
+                                & sc.exe start $ServiceName > $null 2>&1
+                            }
+                        }
+                        $restartTimes.Add((Get-Date))
+                    }
+                }
+            } elseif (($cycle % $ProbeEvery) -eq 0 -and -not $happReload) {
+                if ($tunActive) {
+                    Write-UltraLog ("Heartbeat cycle={0} strategy={1} healthy=True happTun=True happSync={2} (WinDivert excluded, probe/rotation skipped)" -f $cycle, $st.Strategy, $st.UltraHappSync)
+                    Start-Sleep -Seconds $IntervalSec
+                    continue
+                }
+                $probe = Invoke-Probe -Names $WatchTargetNames -TimeoutSec $TimeoutSec -Retries 0 -Quiet
+                if ($probe.Score -lt 100) {
+                    $consecutiveFails++
+                    Warn "Проверка каналов не прошла ($($probe.Passed)/$($probe.Total)), серия $consecutiveFails"
+                    if ($consecutiveFails -ge 2) {
+                        $next = Get-NextStrategy -Current $st.Strategy
+                        if ($next) {
+                            Warn "Переключаюсь на стратегию: $next"
+                            if (Install-Strategy -StrategyName $next -Quiet) {
+                                Start-Sleep -Seconds 2
+                                $p2 = Invoke-Probe -Names $WatchTargetNames -TimeoutSec $TimeoutSec -Retries 0 -Quiet
+                                if ($p2.Score -gt $probe.Score) {
+                                    $state = Get-State
+                                    if ($state) { $state.CurrentStrategy = $next; Save-State $state }
+                                    Ok "Смена стратегии помогла: $next ($($p2.Passed)/$($p2.Total))"
+                                    $consecutiveFails = 0
+                                } else {
+                                    Warn "Новая стратегия не лучше, откатываюсь к $($st.Strategy)"
+                                    Install-Strategy -StrategyName $st.Strategy -Quiet | Out-Null
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    if ($consecutiveFails -gt 0) { Ok 'Каналы восстановлены' }
+                    $consecutiveFails = 0
+                }
+            } else {
+                Write-UltraLog ("Heartbeat cycle={0} strategy={1} healthy=True happSync={2}" -f $cycle, $st.Strategy, $st.UltraHappSync)
+            }
+        } catch {
+            Err ("Watchdog exception: " + $_.Exception.Message)
+        }
+        Start-Sleep -Seconds $IntervalSec
+    }
+}
+
+function Get-NextStrategy {
+    param([string]$Current)
+    $ranked = @()
+    $state = Get-State
+    if ($state -and $state.Ranking) { $ranked = @($state.Ranking | ForEach-Object { $_.Strategy }) }
+    $all = @(Get-StrategyList | ForEach-Object { $_.BaseName })
+    $ordered = @()
+    foreach ($n in ($ranked + $all)) { if ($ordered -notcontains $n) { $ordered += $n } }
+    $idx = [Array]::IndexOf($ordered, $Current)
+    if ($idx -lt 0 -or $idx -ge ($ordered.Count - 1)) { return $ordered[0] }
+    return $ordered[$idx + 1]
+}
+
+# ---------------------------------------------------------------------------
+# Autostart (HKCU Run)
+# ---------------------------------------------------------------------------
+$RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$RunName = 'ZapretUltraWatchdog'
+
+function Set-Autostart {
+    param([ValidateSet('on','off','status')][string]$Mode = 'status')
+    $val = (Get-ItemProperty -Path $RunKey -Name $RunName -ErrorAction SilentlyContinue).$RunName
+    switch ($Mode) {
+        'on' {
+            $cmd = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $PSCommandPath + '" -Command watchdog -Hidden'
+            New-ItemProperty -Path $RunKey -Name $RunName -Value $cmd -PropertyType String -Force | Out-Null
+            Ok 'Автозапуск watchdog включён'
+        }
+        'off' {
+            Remove-ItemProperty -Path $RunKey -Name $RunName -ErrorAction SilentlyContinue
+            Ok 'Автозапуск watchdog выключен'
+        }
+        'status' {
+            if ($val) { Info "Автозапуск: ВКЛЮЧЁН" } else { Info 'Автозапуск: ВЫКЛЮЧЕН' }
+        }
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Diagnostics
+# ---------------------------------------------------------------------------
+function Invoke-Diagnose {
+    $lines = New-Object System.Collections.Generic.List[string]
+    function Add([string]$s, [string]$tag = '') { $lines.Add(('{0} {1}' -f $tag, $s)) }
+
+    Add '=== ZAPRET ULTRA DIAGNOSTICS ==='
+    Add ('Time      : ' + (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'))
+    Add ('Path      : ' + $Root)
+    $st = Get-ZapretStatus
+    Add ('Strategy  : ' + $(if ($st.Strategy) { $st.Strategy } else { '(none)' }))
+    Add ('Service   : ' + $st.ServiceStatus)
+    Add ('WinDivert : ' + $st.WinDivert)
+    Add ('winws2    : ' + $st.WinwsCount + ' (' + $st.WinwsPids + ')')
+    Add ('Happ sync : ' + $st.HappSync)
+    Add ('Watchdog  : ' + $(if (Test-Path $PidFile) { 'pid ' + (Get-Content $PidFile) } else { 'off' }))
+    Add ''
+    Add '--- Checks ---'
+    Add ('BFE service          : ' + $(if ((Get-Service BFE -ErrorAction SilentlyContinue).Status -eq 'Running') { 'OK' } else { 'FAIL (required)' }))
+    $proxy = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue)
+    Add ('System proxy         : ' + $(if ($proxy.ProxyEnable -eq 1) { 'ENABLED ' + $proxy.ProxyServer } else { 'OK (off)' }))
+    $tsOk = (& netsh.exe interface tcp show global | Out-String) -match 'timestamps\s*:\s*enabled'
+    Add ('TCP timestamps       : ' + $(if ($tsOk) { 'OK' } else { 'DISABLED' }))
+    Add ('WinDivert64.sys      : ' + $(if (Test-Path (Join-Path $BinDir 'WinDivert64.sys')) { 'OK' } else { 'MISSING' }))
+    $hosts = Join-Path $env:WINDIR 'System32\drivers\etc\hosts'
+    Add ('Hosts youtube entry  : ' + $(if ((Select-String -LiteralPath $hosts -Pattern 'youtube\.com|youtu\.be' -Quiet -ErrorAction SilentlyContinue)) { 'FOUND (may break YouTube)' } else { 'OK' }))
+    Add ('Cyrillic path        : ' + $(if ($Root -match '[а-яА-ЯёЁ]') { 'YES (move to ASCII path)' } else { 'OK' }))
+    Add ('OneDrive path        : ' + $(if ($env:OneDrive -and $Root.StartsWith($env:OneDrive, [StringComparison]::OrdinalIgnoreCase)) { 'YES (move)' } else { 'OK' }))
+    $conflicts = @()
+    foreach ($n in @('GoodbyeDPI','discordfix_zapret','winws1','winws2','AdguardSvc','Killer','SmartByte')) {
+        if (Get-Service -Name $n -ErrorAction SilentlyContinue) { $conflicts += $n }
+    }
+    Add ('Conflicting services : ' + $(if ($conflicts) { $conflicts -join ', ' } else { 'none' }))
+    $vpn = @(Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -match 'VPN|HappService' } | ForEach-Object { $_.Name })
+    Add ('VPN/Happ services    : ' + $(if ($vpn) { $vpn -join ', ' } else { 'none' }))
+    Add ('curl.exe             : ' + $(if (Test-Path (Join-Path $env:WINDIR 'System32\curl.exe')) { 'OK' } else { 'MISSING' }))
+    Add ''
+    Add '--- Last probe / autopilot state ---'
+    $state = Get-State
+    if ($state) {
+        Add ('Updated      : ' + $state.UpdatedAt)
+        Add ('Winner       : ' + $state.CurrentStrategy + ' (' + $state.BestScore + '%)')
+        foreach ($r in @($state.Ranking)) { Add ('  {0,-32} {1}/{2} {3,5}% {4,6}ms' -f $r.Strategy, $r.Passed, $r.Total, $r.Score, $r.AvgMs) }
+    } else { Add '(autopilot not run yet)' }
+    Add ''
+    Add '--- Live probe (core targets) ---'
+    $probe = Invoke-Probe -Names $CoreTargetNames -TimeoutSec $TimeoutSec -Retries 0 -Quiet
+    foreach ($r in @($probe.Results)) {
+        Add ('  {0,-22} {1,-6} {2,6} ms  http={3} exit={4}' -f $r.Name, $(if ($r.Ok) {'OK'} else {'FAIL'}), $r.Ms, $r.Code, $r.Exit)
+    }
+    Add ('Score: {0}/{1} ({2}%)' -f $probe.Passed, $probe.Total, $probe.Score)
+
+    $report = $lines -join "`r`n"
+    [IO.File]::WriteAllText($DiagFile, $report, (New-Object System.Text.UTF8Encoding($false)))
+    Out-Console $report 'Gray'
+    Ok "Отчёт сохранён: $DiagFile"
+}
+
+# ---------------------------------------------------------------------------
+# Rollback to the exact original service configuration
+# ---------------------------------------------------------------------------
+function Invoke-Restore {
+    $original = Join-Path $BackupDir 'original-service.json'
+    if (-not (Test-Path -LiteralPath $original)) { throw "Нет бэкапа: $original" }
+    Enter-UltraLock
+    try {
+    $b = Get-Content -LiteralPath $original -Raw -Encoding UTF8 | ConvertFrom-Json
+    if (-not $b.BinPath) { throw 'В бэкапе нет BIN_PATH' }
+    Backup-ServiceConfig -Reason 'before-restore' | Out-Null
+    $bat = @(
+        '@echo off',
+        'sc stop zapret >nul 2>&1',
+        'sc delete zapret >nul 2>&1',
+        'ping -n 3 127.0.0.1 >nul',
+        ('sc create zapret binPath= "' + ($b.BinPath.Replace('"', '\"')) + '" DisplayName= "zapret" start= auto'),
+        'sc start zapret'
+    ) -join "`r`n"
+    Invoke-CmdScript -ScriptText $bat -Label 'restore original' | Out-Null
+    if ($b.Strategy) { & reg.exe add $b.RegPath /v $b.RegValue /t REG_SZ /d "$($b.Strategy)" /f > $null 2>&1 }
+    Ok ("Восстановлен исходный сервис (стратегия: {0})" -f $(if ($b.Strategy) { $b.Strategy } else { 'не указана' }))
+    } finally { Exit-UltraLock }
+}
+
+# ---------------------------------------------------------------------------
+# Improved Happ sync management
+# ---------------------------------------------------------------------------
+$OldHappSync = Join-Path $UtilsDir 'happ-zapret-sync.ps1'
+$NewHappSync = Join-Path $UltraDir 'happ-sync.ps1'
+$HappPidFile = Join-Path $UltraDir 'happ-sync.pid'
+
+function Start-UltraHappSync {
+    if (-not (Test-Path -LiteralPath $NewHappSync)) { throw "Не найден $NewHappSync" }
+    # Backup original user sync script once
+    $bak = Join-Path $BackupDir 'happ-zapret-sync.ps1.orig'
+    if ((Test-Path -LiteralPath $OldHappSync) -and -not (Test-Path -LiteralPath $bak)) {
+        Copy-Item -LiteralPath $OldHappSync -Destination $bak
+        Info "Оригинальный скрипт сохранён: $bak"
+    }
+    # Stop old sync process (it restarts zapret with zero debounce)
+    $oldProcs = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -like '*utils\happ-zapret-sync.ps1*' })
+    foreach ($op in $oldProcs) {
+        Stop-Process -Id $op.ProcessId -Force -ErrorAction SilentlyContinue
+        Info "Остановлен старый happ-zapret-sync (PID $($op.ProcessId))"
+    }
+    # Archive coarse /24 learned list and start fresh exact-IP list
+    $happList = Join-Path $ListsDir 'ipset-exclude-user.txt.happ'
+    if ((Test-Path -LiteralPath $happList) -and -not (Test-Path -LiteralPath ($happList + '.coarse-backup'))) {
+        Copy-Item -LiteralPath $happList -Destination ($happList + '.coarse-backup') -Force
+        Set-Content -LiteralPath $happList -Value '' -Encoding ASCII
+        Info "Старый список /24 перенесён в $happList.coarse-backup"
+    }
+    $arg = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $NewHappSync + '"'
+    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $arg -WindowStyle Hidden -PassThru
+    Set-Content -LiteralPath $HappPidFile -Value $p.Id -Encoding ASCII
+    Ok "Улучшенный Happ sync запущен (PID $($p.Id)), точные /32, debounce 10с"
+}
+
+function Stop-UltraHappSync {
+    $pidVal = Get-Content -LiteralPath $HappPidFile -ErrorAction SilentlyContinue
+    if ($pidVal) {
+        Stop-Process -Id ([int]$pidVal) -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $HappPidFile -Force -ErrorAction SilentlyContinue
+        Ok 'Улучшенный Happ sync остановлен'
+    } else { Info 'Улучшенный Happ sync не запущен' }
+}
+
+function Restore-OldHappSync {
+    Stop-UltraHappSync
+    $bak = Join-Path $BackupDir 'happ-zapret-sync.ps1.orig'
+    if (-not (Test-Path -LiteralPath $bak)) { throw "Нет бэкапа оригинального скрипта: $bak" }
+    $bakList = Join-Path $ListsDir 'ipset-exclude-user.txt.happ.coarse-backup'
+    if (Test-Path -LiteralPath $bakList) {
+        Copy-Item -LiteralPath $bakList -Destination (Join-Path $ListsDir 'ipset-exclude-user.txt.happ') -Force
+    }
+    $arg = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $OldHappSync + '"'
+    $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $arg -WindowStyle Hidden -PassThru
+    Ok "Восстановлен исходный happ-zapret-sync (PID $($p.Id))"
+}
+
+# ---------------------------------------------------------------------------
+# Status / Menu
+# ---------------------------------------------------------------------------
+function Show-Status {
+    $st = Get-ZapretStatus
+    $state = Get-State
+    Out-Console '=== ZAPRET ULTRA: СТАТУС ===' 'Cyan'
+    Out-Console ('  Сервис zapret      : ' + $st.ServiceStatus) $(if ($st.Healthy) {'Green'} else {'Red'})
+    Out-Console ('  WinDivert          : ' + $st.WinDivert) 'Gray'
+    Out-Console ('  winws2 процесс      : ' + $st.WinwsCount + ' PID ' + $st.WinwsPids) 'Gray'
+    Out-Console ('  Стратегия          : ' + $(if ($st.Strategy) { $st.Strategy } else { '(none)' })) 'Yellow'
+    $hs = if (Test-Path -LiteralPath $HappPidFile) { 'ULTRA (PID ' + (Get-Content $HappPidFile) + ')' }
+          elseif ($st.HappSync) { 'старый (DebounceSec=0)' } else { 'не запущен' }
+    Out-Console ('  Happ sync          : ' + $hs) 'Gray'
+    Out-Console ('  Watchdog           : ' + $(if (Test-Path $PidFile) { 'PID ' + (Get-Content $PidFile) } else { 'выключен' })) 'Gray'
+    if ($state) { Out-Console ('  Автопилот          : ' + $state.CurrentStrategy + ' (' + $state.BestScore + '%) от ' + $state.UpdatedAt) 'Green' }
+    $as = (Get-ItemProperty -Path $RunKey -Name $RunName -ErrorAction SilentlyContinue).$RunName
+    Out-Console ('  Автозапуск         : ' + $(if ($as) { 'вкл' } else { 'выкл' })) 'Gray'
+}
+
+function Show-Menu {
+    while ($true) {
+        Show-Status
+        Out-Console '' 'Gray'
+        Out-Console '  1. Проверить цели (probe)' 'White'
+        Out-Console '  2. Автопилот: подобрать лучшую стратегию' 'White'
+        Out-Console '  3. Выбрать стратегию вручную' 'White'
+        Out-Console '  4. Watchdog: включить / выключить' 'White'
+        Out-Console '  5. Автозапуск watchdog: вкл / выкл' 'White'
+        Out-Console '  6. Диагностика' 'White'
+        Out-Console '  7. Восстановить исходный zapret 2.0.0' 'White'
+        Out-Console '  8. Последние строки лога' 'White'
+        Out-Console ('  9. Happ sync: ' + $(if (Test-Path -LiteralPath $HappPidFile) { 'вернуть старый' } else { 'включить ULTRA' })) 'White'
+        Out-Console ' 10. Применить фильтр Happ (перезапуск zapret)' 'White'
+        Out-Console '  0. Выход' 'White'
+        $choice = Read-Host '  Выберите пункт'
+        switch ($choice) {
+            '1' { Invoke-Probe -Names $CoreTargetNames -TimeoutSec $TimeoutSec -Retries $Retries | Out-Null }
+            '2' { Invoke-Autopilot | Out-Null }
+            '3' {
+                $list = @(Get-StrategyList)
+                for ($i = 0; $i -lt $list.Count; $i++) { Out-Console ('  {0,2}. {1}' -f ($i + 1), $list[$i].BaseName) 'Gray' }
+                $n = Read-Host '  Номер стратегии (0 = отмена)'
+                $idx = 0
+                if ([int]::TryParse($n, [ref]$idx) -and $idx -ge 1 -and $idx -le $list.Count) {
+                    Install-Strategy -StrategyName $list[$idx - 1].BaseName
+                    Start-Sleep -Seconds 2
+                    Invoke-Probe -Names $WatchTargetNames -TimeoutSec $TimeoutSec -Retries 0 | Out-Null
+                }
+            }
+            '4' {
+                if (Test-Path -LiteralPath $PidFile) { Stop-Watchdog } else { Start-Watchdog }
+            }
+            '5' {
+                $as = (Get-ItemProperty -Path $RunKey -Name $RunName -ErrorAction SilentlyContinue).$RunName
+                Set-Autostart -Mode $(if ($as) { 'off' } else { 'on' })
+            }
+            '6' { Invoke-Diagnose }
+            '7' { Invoke-Restore }
+            '8' { if (Test-Path $LogFile) { Get-Content -LiteralPath $LogFile -Tail 30 } else { Info 'Лог пуст' } }
+            '9' { if (Test-Path -LiteralPath $HappPidFile) { Restore-OldHappSync } else { Start-UltraHappSync } }
+            '10' { $cur = (Get-ItemProperty -Path $RegPath -Name $RegValue -ErrorAction SilentlyContinue).$RegValue; Install-Strategy -StrategyName $(if ($cur) { $cur } else { 'general (ALT)' }) }
+            '0' { return }
+            default { Warn 'Неверный пункт меню' }
+        }
+        if ($choice -ne '0') { Read-Host '  Нажмите Enter для продолжения' | Out-Null }
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Dispatch
+# ---------------------------------------------------------------------------
+switch ($Command) {
+    'status'        { Show-Status }
+    'probe'         { Invoke-Probe -Names $CoreTargetNames -TimeoutSec $TimeoutSec -Retries $Retries | Out-Null }
+    'autopilot'     { Assert-Admin; Invoke-Autopilot | Out-Null }
+    'install'       { Assert-Admin; if (-not $Strategy) { throw 'Укажите -Strategy "имя"' }; Install-Strategy -StrategyName $Strategy }
+    'watchdog'      { Run-WatchdogLoop }
+    'watchdog-start'{ Assert-Admin; Start-Watchdog }
+    'watchdog-stop' { Assert-Admin; Stop-Watchdog }
+    'diagnose'      { Invoke-Diagnose }
+    'restore'       { Assert-Admin; Invoke-Restore }
+    'autostart'     { Set-Autostart -Mode $(if ($Strategy) { $Strategy } else { 'status' }) }
+    'log'           { if (Test-Path $LogFile) { Get-Content -LiteralPath $LogFile -Tail 40 } else { Info 'Лог пуст' } }
+    'happ-sync-start'   { Assert-Admin; Start-UltraHappSync }
+    'happ-sync-stop'    { Assert-Admin; Stop-UltraHappSync }
+    'happ-sync-restore' { Assert-Admin; Restore-OldHappSync }
+    'happ-filter-apply' {
+        Assert-Admin
+        if (-not (Test-Path -LiteralPath $HappWfFile)) { throw "Нет файла фильтра: $HappWfFile" }
+        $cur = (Get-ItemProperty -Path $RegPath -Name $RegValue -ErrorAction SilentlyContinue).$RegValue
+        if (-not $cur) { $cur = 'general (ALT)' }
+        Info "Применяю WinDivert-фильтр Happ для стратегии '$cur'..."
+        Install-Strategy -StrategyName $cur
+    }
+    'menu'          { Assert-Admin; Show-Menu }
+}

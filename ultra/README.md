@@ -1,0 +1,89 @@
+# ZAPRET ULTRA
+
+Надстройка над `zapret-discord-youtube 2.0.0` (`bin\winws2.exe` + `lua\zapret-antidpi.lua`).
+Не ломает совместимость со штатным `service.bat` и штатными `.bat`-стратегиями.
+
+## Запуск
+
+От имени администратора в корне папки:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File ultra\zapret-ultra.ps1 menu
+```
+
+Или напрямую:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File ultra\zapret-ultra.ps1 status
+powershell -NoProfile -ExecutionPolicy Bypass -File ultra\zapret-ultra.ps1 probe
+powershell -NoProfile -ExecutionPolicy Bypass -File ultra\zapret-ultra.ps1 install -Strategy "general (ALT)"
+powershell -NoProfile -ExecutionPolicy Bypass -File ultra\zapret-ultra.ps1 autopilot
+powershell -NoProfile -ExecutionPolicy Bypass -File ultra\zapret-ultra.ps1 diagnose
+```
+
+## Команды
+
+| Команда | Что делает |
+|---|---|
+| `menu` | Интерактивное меню на русском |
+| `status` | Сервис, WinDivert, winws2, стратегия, Happ sync, watchdog, автозапуск |
+| `probe` | Зонд 8 целей (Discord / YouTube / Google) через `curl.exe` |
+| `install -Strategy "имя"` | Ставит стратегию с бэкапом конфига сервиса в `ultra\backup\` |
+| `autopilot` | Перебирает стратегии и выбирает лучшую по доступности и задержке |
+| `watchdog-start` / `watchdog-stop` | Самолечение сервиса, при повторных сбоях — смена стратегии с откатом |
+| `autostart -Strategy on\|off` | Автозапуск watchdog через `HKCU\...\Run` |
+| `diagnose` | Диагностика окружения |
+| `restore` | Откат к исходному сервису из `ultra\backup\original-service.json` |
+| `log` | Последние строки `ultra\ultra.log` |
+| `happ-sync-start` / `stop` / `restore` | Управление заменой `utils\happ-zapret-sync.ps1` |
+| `happ-filter-apply` | Переустановить текущую стратегию с актуальным фильтром Happ |
+
+## Стратегии
+
+* `general (ALT)` — штатная, самая быстрая и стабильная на этой сети (рекомендуется).
+* `ULTRA (Adaptive).bat`, `ULTRA (Max).bat` — усиленные стратегии поверх базы 2.0.0.
+  `ULTRA (Adaptive)` на этой сети замедляла/рвала соединения, `ULTRA (Max)` прошла зонд 8/8,
+  но медленнее `general (ALT)` (≈513 мс против ≈352 мс).
+
+## Теперь можно сидеть с Happ VPN — конфликтов больше нет
+
+Старый `utils\happ-zapret-sync.ps1` (оригинал в `ultra\backup\happ-zapret-sync.ps1.orig`)
+постоянно перезапускал `zapret` и рвал активный TLS (`EPROTO`). Заменён на `ultra\happ-sync.ps1`:
+**zapret и Happ VPN больше не конфликтуют**, их можно включать и использовать одновременно.
+
+Почему так:
+* WinDivert 2.2 **не поддерживает `processId`** на сетевом слое (`NETWORK`), поэтому
+  исключить `xray.exe` по PID невозможно (`WinDivertOpen` → err=87).
+* `--ipset-exclude` в Lua убирает только десинхронизацию, но пакеты всё равно
+  попадают в очередь WinDivert и могут теряться при рестарте сервиса.
+* Happ работает через TUN-адаптер `happ-xray`. Исключив сам интерфейс на уровне
+  WinDivert-фильтра, мы гарантируем, что трафик VPN вообще не попадёт в перехват `zapret`.
+
+Решение: `ultra\happ-sync.ps1` каждые 15 с обновляет
+`lists\windivert-happ-exclude.wf`, который `Install-Strategy` автоматически подключает
+через `--wf-raw-filter=@"..\lists\windivert-happ-exclude.wf"`. В файл входят:
+
+1. `ifIdx != <индекс happ-xray>` — **весь трафик через TUN Happ вообще не перехватывается**;
+2. подсети нод Happ (обученные по `xray.exe`);
+3. ручные исключения из `lists\ipset-exclude-user.txt.manual`.
+
+`happ-sync.ps1` **никогда не перезапускает zapret сам**. Если индекс TUN изменился,
+применить новый фильтр можно вручную: `happ-filter-apply`
+(безопасно: рестарт не рвёт TLS через TUN).
+
+## Автопилот и Happ
+
+Пока включён Happ TUN, zapret не влияет на трафик через VPN. Поэтому:
+* watchdog не крутит стратегии по результатам зонда при активном TUN;
+* для честного `autopilot` отключите Happ, сравните стратегии и включите обратно
+  (фильтр исключений при этом остаётся совместимым).
+
+## Файлы
+
+* `ultra\zapret-ultra.ps1` — оркестратор / панель / watchdog / автопилот.
+* `ultra\happ-sync.ps1`, `ultra\happ-sync.pid`, `ultra\happ-sync.log` — обучение исключений.
+* `ultra\state.json` — результаты автопилота.
+* `ultra\backup\` — бэкапы конфига сервиса и исходного `happ-zapret-sync.ps1`.
+* `lists\windivert-happ-exclude.wf` — текущий WinDivert-фильтр исключений.
+* `lists\ipset-exclude-user.txt` — итоговый Lua-список исключений (генерируется автоматически).
+  Ручные записи добавляйте в `lists\ipset-exclude-user.txt.manual`.
