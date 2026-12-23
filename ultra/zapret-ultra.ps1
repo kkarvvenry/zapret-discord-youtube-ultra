@@ -76,6 +76,15 @@ function Write-UltraLog {
     } catch { }
 }
 
+function Write-UltraEvent {
+    param([string]$Message, [string]$Type = 'Information', [int]$EventId = 1000)
+    try {
+        if ([System.Diagnostics.EventLog]::SourceExists('ZapretUltra')) {
+            Write-EventLog -LogName Application -Source 'ZapretUltra' -EntryType $Type -EventId $EventId -Message $Message
+        }
+    } catch { }
+}
+
 function Out-Console {
     param([string]$Text, [string]$Color = 'Gray')
     if ($script:Hidden) { return }
@@ -609,6 +618,12 @@ function Stop-Watchdog {
 
 function Run-WatchdogLoop {
     Assert-Admin
+    $existing = Get-Content -LiteralPath $PidFile -ErrorAction SilentlyContinue
+    if ($existing -and [int]$existing -ne $PID -and
+        (Get-Process -Id ([int]$existing) -ErrorAction SilentlyContinue)) {
+        Info "Watchdog уже запущен (PID $existing) - выхожу"
+        return
+    }
     Set-Content -LiteralPath $PidFile -Value $PID -Encoding ASCII
     Info "Watchdog стартовал (PID $PID), interval=${IntervalSec}s, probeEvery=${ProbeEvery}"
     $cycle = 0
@@ -705,9 +720,11 @@ function Run-WatchdogLoop {
                                         $state = Get-State
                                         if ($state) { $state.CurrentStrategy = $next; Save-State $state }
                                         Ok "Смена стратегии помогла: $next ($($p2.Passed)/$($p2.Total))"
+                                        Write-UltraEvent ("Watchdog: смена стратегии помогла: $next ($($p2.Passed)/$($p2.Total))") 'Warning'
                                         $consecutiveFails = 0
                                     } else {
                                         Warn "Новая стратегия не лучше, откатываюсь к $($st.Strategy)"
+                                        Write-UltraEvent ("Watchdog: стратегия $next не лучше, откат к $($st.Strategy)") 'Warning'
                                         Install-Strategy -StrategyName $st.Strategy -Quiet | Out-Null
                                         $lastRotationFail = Get-Date
                                         $consecutiveFails = 0
@@ -1024,6 +1041,7 @@ function Repair-HappSync {
         Install-Strategy -StrategyName $cur -Quiet | Out-Null
         Set-Content -LiteralPath $HappMarker -Value $sig -Encoding ASCII
         Write-UltraLog ("Happ sync: фильтр изменён (ifIdx={0}), стратегия {1} переустановлена" -f $sig, $cur)
+        Write-UltraEvent ("Happ sync: фильтр ifIdx=$sig применён, стратегия $cur переустановлена") 'Warning'
         if (-not $Quiet) { Ok "Happ sync вылечен: фильтр ifIdx=$sig применён" }
     }
 }
@@ -1121,6 +1139,8 @@ function Invoke-Heal {
 
     if ($issues.Count -eq 0) { Ok 'Итог: всё здорово, лечить нечего' }
     else { Warn ('Итог: обнаружено/исправлено - ' + (($issues | Select-Object -Unique) -join '; ')) }
+    Write-UltraEvent ('Heal: ' + $(if ($issues.Count -eq 0) { 'all healthy' } else { (($issues | Select-Object -Unique) -join '; ') })) `
+                     $(if ($issues.Count -eq 0) { 'Information' } else { 'Warning' })
 }
 
 # ---------------------------------------------------------------------------
@@ -1133,6 +1153,11 @@ function Invoke-Setup {
     if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') {
         Warn 'ARM64: драйвер WinDivert собран под x64 и может не загрузиться - проверь после установки'
     }
+    try {
+        if (-not [System.Diagnostics.EventLog]::SourceExists('ZapretUltra')) {
+            New-EventLog -LogName Application -Source 'ZapretUltra'
+        }
+    } catch { }
     $missing = @()
     foreach ($f in @($ExePath, (Join-Path $BinDir 'WinDivert.dll'), (Join-Path $BinDir 'WinDivert64.sys'))) {
         if (-not (Test-Path -LiteralPath $f)) { $missing += (Split-Path -Leaf $f) }
@@ -1268,7 +1293,7 @@ switch ($Command) {
     'watchdog-stop' { Assert-Admin; Stop-Watchdog }
     'diagnose'      { Invoke-Diagnose }
     'restore'       { Assert-Admin; Invoke-Restore }
-    'autostart'     { Set-Autostart -Mode $(if ($Strategy) { $Strategy } else { 'status' }) }
+    'autostart'     { Assert-Admin; Set-Autostart -Mode $(if ($Strategy) { $Strategy } else { 'status' }) }
     'log'           { if (Test-Path $LogFile) { Get-Content -LiteralPath $LogFile -Tail 40 } else { Info 'Лог пуст' } }
     'happ-sync-start'   { Assert-Admin; Start-UltraHappSync }
     'happ-sync-stop'    { Assert-Admin; Stop-UltraHappSync }
