@@ -36,6 +36,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File ultra\zapret-ultra.ps1 diagn
 | `heal` | Разово найти и вылечить проблемы: сервис (+recovery в Windows), Happ sync/фильтр, DNS, каналы; при необходимости сменить стратегию с откатом |
 | `setup` | Развернуть на новой машине: проверить файлы и архитектуру, поставить стратегию по умолчанию, поднять Happ-слой (если он есть), при необходимости прогнать автопилот, включить watchdog и автозапуск, финальная проверка |
 | `report` | Собрать пакет диагностики одним zip: статус, конфиг службы, стратегии, хвосты логов, `diagnose` |
+| `update-check` | Сравнить локальную `VERSION` с последним релизом на GitHub (watchdog делает это раз в сутки сам) |
 | `restore` | Откат к исходному сервису из `ultra\backup\original-service.json` |
 | `log` | Последние строки `ultra\ultra.log` |
 | `happ-sync-start` / `stop` / `restore` | Управление заменой `utils\happ-zapret-sync.ps1` |

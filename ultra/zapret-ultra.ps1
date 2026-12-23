@@ -13,7 +13,7 @@ param(
     [ValidateSet('status', 'probe', 'autopilot', 'install', 'watchdog', 'watchdog-start',
                  'watchdog-stop', 'diagnose', 'restore', 'menu', 'autostart', 'log',
                  'happ-sync-start', 'happ-sync-stop', 'happ-sync-restore',
-                 'happ-filter-apply', 'heal', 'setup', 'report')]
+                 'happ-filter-apply', 'heal', 'setup', 'report', 'update-check')]
     [string]$Command = 'menu',
     [string]$Strategy,
     [int]$Timeout = 4,
@@ -43,6 +43,7 @@ $UtilsDir    = Join-Path $Root 'utils'
 $ServiceBat  = Join-Path $Root 'service.bat'
 $ExePath     = Join-Path $BinDir 'winws2.exe'
 $TargetsFile = Join-Path $UtilsDir 'targets.txt'
+$VersionFile = Join-Path $Root 'VERSION'
 $StateFile   = Join-Path $UltraDir 'state.json'
 $LogFile     = Join-Path $UltraDir 'ultra.log'
 $DiagFile    = Join-Path $UltraDir 'diagnostics.txt'
@@ -655,6 +656,13 @@ function Run-WatchdogLoop {
                 Start-Sleep -Seconds $IntervalSec
                 continue
             }
+            # Daily update check (once per 24h)
+            $updateStamp = Join-Path $UltraDir '.last-update-check'
+            if (-not (Test-Path -LiteralPath $updateStamp) -or
+                (Get-Item -LiteralPath $updateStamp).LastWriteTime -lt (Get-Date).AddHours(-24)) {
+                try { Invoke-UpdateCheck -Quiet | Out-Null } catch { }
+                Set-Content -LiteralPath $updateStamp -Value (Get-Date -Format o) -Encoding ASCII
+            }
             $st = Get-ZapretStatus
             if ($st.BinPath -and $st.BinPath.IndexOf($Root, [StringComparison]::OrdinalIgnoreCase) -lt 0 -and
                 $lastBinFix -lt (Get-Date).AddMinutes(-10)) {
@@ -899,6 +907,54 @@ function Invoke-Report {
     } finally {
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
     }
+}
+
+# ---------------------------------------------------------------------------
+# Update check against GitHub releases
+# ---------------------------------------------------------------------------
+function Get-LocalVersion {
+    if (Test-Path -LiteralPath $VersionFile) {
+        return (((Get-Content -LiteralPath $VersionFile -TotalCount 1) + '').Trim())
+    }
+    return 'unknown'
+}
+
+function ConvertTo-Ver {
+    param([string]$Tag)
+    $m = [regex]::Match($Tag, '\d+(\.\d+){1,3}')
+    if ($m.Success) { try { return [version]$m.Value } catch { } }
+    return $null
+}
+
+function Invoke-UpdateCheck {
+    param([switch]$Quiet)
+    $local = Get-LocalVersion
+    $latestTag = ''
+    $url = ''
+    try {
+        $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/kkarvvenry/zapret-discord-youtube-ultra/releases/latest' `
+            -Headers @{ 'User-Agent' = 'zapret-ultra' } -TimeoutSec 10
+        $latestTag = $rel.tag_name
+        $url = $rel.html_url
+    } catch {
+        if (-not $Quiet) { Warn 'Не удалось проверить обновления (нет сети или лимит GitHub API)' }
+        return $null
+    }
+    $lv = ConvertTo-Ver $local
+    $rv = ConvertTo-Ver $latestTag
+    $newer = [bool]($lv -and $rv -and $rv -gt $lv)
+    if (-not $Quiet) {
+        Info ("Текущая версия : {0}" -f $local)
+        Info ("Последний релиз: {0}" -f $latestTag)
+        if ($newer) { Warn ("Доступно обновление: {0}" -f $url) }
+        elseif ($lv -and $rv -and $lv -gt $rv) { Ok 'Локальная сборка новее последнего релиза (dev)' }
+        else { Ok 'Установлена актуальная версия' }
+    }
+    if ($newer) {
+        Write-UltraLog ("Update available: local=$local latest=$latestTag $url")
+        Write-UltraEvent ("Доступно обновление ZAPRET ULTRA: $latestTag ($url)") 'Information' 1001
+    }
+    return [PSCustomObject]@{ Local = $local; Latest = $latestTag; Newer = $newer; Url = $url }
 }
 
 function Invoke-Diagnose {
@@ -1339,6 +1395,7 @@ function Show-Menu {
         Out-Console ' 11. Автолечение (heal)' 'White'
         Out-Console ' 12. Настройка на новой машине (setup)' 'White'
         Out-Console ' 13. Собрать пакет диагностики (report)' 'White'
+        Out-Console ' 14. Проверить обновления' 'White'
         Out-Console '  0. Выход' 'White'
         $choice = Read-Host '  Выберите пункт'
         switch ($choice) {
@@ -1371,6 +1428,7 @@ function Show-Menu {
             '11' { Invoke-Heal }
             '12' { Invoke-Setup }
             '13' { Invoke-Report | Out-Null }
+            '14' { Invoke-UpdateCheck | Out-Null }
             '0' { return }
             default { Warn 'Неверный пункт меню' }
         }
@@ -1407,5 +1465,6 @@ switch ($Command) {
     'heal'          { Invoke-Heal }
     'setup'         { Invoke-Setup }
     'report'        { Invoke-Report }
+    'update-check'  { Invoke-UpdateCheck | Out-Null }
     'menu'          { Assert-Admin; Show-Menu }
 }
