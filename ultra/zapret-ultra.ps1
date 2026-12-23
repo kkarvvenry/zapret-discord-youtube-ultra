@@ -566,6 +566,20 @@ function Invoke-Autopilot {
 # ---------------------------------------------------------------------------
 # Watchdog: self-healing service + health rotation
 # ---------------------------------------------------------------------------
+function Test-BasicConnectivity {
+    # Raw TCP to well-known IPs: if even this fails, the problem is the
+    # network/VPN, not the desync strategy - rotating would be pointless.
+    param([int]$TimeoutMs = 2000)
+    foreach ($t in @(@('1.1.1.1', 443), @('8.8.8.8', 443))) {
+        $client = New-Object System.Net.Sockets.TcpClient
+        try {
+            $iar = $client.BeginConnect($t[0], $t[1], $null, $null)
+            if ($iar.AsyncWaitHandle.WaitOne($TimeoutMs) -and $client.Connected) { return $true }
+        } catch { } finally { $client.Close() }
+    }
+    return $false
+}
+
 function Test-HappTunActive {
     # When the Happ TUN is up, WinDivert excludes its ifIdx, so zapret does
     # not affect traffic through the VPN. Probe failures then mean VPN/network
@@ -592,7 +606,7 @@ function Start-Watchdog {
     # Keep the scheduled-task autostart pointing at this copy of the script
     $taskXml = Get-AutostartTaskXml
     if ($taskXml -and $taskXml.IndexOf($PSCommandPath, [StringComparison]::OrdinalIgnoreCase) -lt 0) {
-        Set-Autostart -Mode 'on' | Out-Null
+        Set-Autostart -Mode (Get-AutostartMode) | Out-Null
         Info 'Автозапуск обновлён под текущий путь'
     }
     $argLine = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $PSCommandPath +
@@ -706,7 +720,10 @@ function Run-WatchdogLoop {
                     $consecutiveFails++
                     Warn "Проверка каналов не прошла ($($probe.Passed)/$($probe.Total)), серия $consecutiveFails"
                     if ($consecutiveFails -ge 2) {
-                        if ($lastRotationFail -gt (Get-Date).AddMinutes(-10)) {
+                        if (-not (Test-BasicConnectivity)) {
+                            Warn 'Нет базового интернета (1.1.1.1:443 недоступен) - стратегии не трогаю'
+                            $consecutiveFails = 0
+                        } elseif ($lastRotationFail -gt (Get-Date).AddMinutes(-10)) {
                             Write-UltraLog 'Смена стратегии на паузе: прошлая попытка не помогла'
                             $consecutiveFails = 0
                         } else {
@@ -773,19 +790,33 @@ function Get-AutostartTaskXml {
     return ($xml | Out-String)
 }
 
+function Get-AutostartMode {
+    $xml = Get-AutostartTaskXml
+    if (-not $xml) { return $null }
+    if ($xml -match '<BootTrigger') { return 'system' }
+    return 'on'
+}
+
 function Set-Autostart {
-    param([ValidateSet('on','off','status')][string]$Mode = 'status')
+    param([ValidateSet('on','off','status','system')][string]$Mode = 'status')
     $legacy = (Get-ItemProperty -Path $RunKey -Name $RunName -ErrorAction SilentlyContinue).$RunName
-    switch ($Mode) {
-        'on' {
-            $esc = { param($s) [Security.SecurityElement]::Escape($s) }
-            $userId  = & $esc "$env:USERDOMAIN\$env:USERNAME"
-            $argLine = & $esc ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $PSCommandPath + '" -Command watchdog -Hidden')
-            $taskXml = @"
+    if ($Mode -in @('on','system')) {
+        $esc = { param($s) [Security.SecurityElement]::Escape($s) }
+        $argLine = & $esc ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $PSCommandPath + '" -Command watchdog -Hidden')
+        if ($Mode -eq 'system') {
+            # SYSTEM at boot: watchdog works even before login
+            $trigger   = '<BootTrigger><Enabled>true</Enabled></BootTrigger>'
+            $principal = '<Principal id="Author"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal>'
+        } else {
+            $userId    = & $esc "$env:USERDOMAIN\$env:USERNAME"
+            $trigger   = '<LogonTrigger><Enabled>true</Enabled></LogonTrigger>'
+            $principal = '<Principal id="Author"><UserId>' + $userId + '</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal>'
+        }
+        $taskXml = @"
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>
-  <Principals><Principal id="Author"><UserId>$userId</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Triggers>$trigger</Triggers>
+  <Principals>$principal</Principals>
   <Settings>
     <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
     <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
@@ -796,20 +827,24 @@ function Set-Autostart {
   <Actions Context="Author"><Exec><Command>powershell.exe</Command><Arguments>$argLine</Arguments></Exec></Actions>
 </Task>
 "@
-            $tmp = Join-Path $env:TEMP ('zapret-task-' + [guid]::NewGuid().ToString('N') + '.xml')
-            [IO.File]::WriteAllText($tmp, $taskXml, [Text.Encoding]::Unicode)
-            try { & schtasks.exe /Create /F /TN $TaskName /XML $tmp > $null 2>&1 } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
-            if ($LASTEXITCODE -ne 0) { Err 'Не удалось создать задачу автозапуска'; return }
-            if ($legacy) { Remove-ItemProperty -Path $RunKey -Name $RunName -ErrorAction SilentlyContinue }
-            Ok 'Автозапуск включён (задача планировщика, права администратора)'
-        }
+        $tmp = Join-Path $env:TEMP ('zapret-task-' + [guid]::NewGuid().ToString('N') + '.xml')
+        [IO.File]::WriteAllText($tmp, $taskXml, [Text.Encoding]::Unicode)
+        try { & schtasks.exe /Create /F /TN $TaskName /XML $tmp > $null 2>&1 } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+        if ($LASTEXITCODE -ne 0) { Err 'Не удалось создать задачу автозапуска'; return }
+        if ($legacy) { Remove-ItemProperty -Path $RunKey -Name $RunName -ErrorAction SilentlyContinue }
+        Ok ('Автозапуск включён (' + $(if ($Mode -eq 'system') { 'SYSTEM, при загрузке' } else { 'при входе, права администратора' }) + ')')
+        return
+    }
+    switch ($Mode) {
         'off' {
             & schtasks.exe /Delete /F /TN $TaskName > $null 2>&1
             if ($legacy) { Remove-ItemProperty -Path $RunKey -Name $RunName -ErrorAction SilentlyContinue }
             Ok 'Автозапуск выключен'
         }
         'status' {
-            if (Get-AutostartTaskXml) { Info 'Автозапуск: ВКЛЮЧЁН (задача планировщика)' }
+            $autoMode = Get-AutostartMode
+            if ($autoMode -eq 'system') { Info 'Автозапуск: ВКЛЮЧЁН (SYSTEM, при загрузке)' }
+            elseif ($autoMode) { Info 'Автозапуск: ВКЛЮЧЁН (при входе пользователя)' }
             elseif ($legacy) { Info 'Автозапуск: старый Run-ключ без прав админа - включи заново' }
             else { Info 'Автозапуск: ВЫКЛЮЧЕН' }
         }
@@ -853,7 +888,8 @@ function Invoke-Diagnose {
     Add ('Happ TUN ifIdx       : ' + $(if ($tunI.Count) { $tunI -join ',' } else { 'not active' }))
     Add ('Happ filter ifIdx    : ' + $(if ($wfI.Count) { $wfI -join ',' } else { '(none)' }))
     $taskXml = Get-AutostartTaskXml
-    Add ('Autostart task       : ' + $(if (-not $taskXml) { 'off' } elseif ($taskXml.IndexOf($PSCommandPath, [StringComparison]::OrdinalIgnoreCase) -ge 0) { 'OK (текущий путь)' } else { 'STALE (старый путь)' }))
+    $autoMode = Get-AutostartMode
+    Add ('Autostart task       : ' + $(if (-not $taskXml) { 'off' } else { $autoMode + ' ' + $(if ($taskXml.IndexOf($PSCommandPath, [StringComparison]::OrdinalIgnoreCase) -ge 0) { 'OK (текущий путь)' } else { 'STALE (старый путь)' }) }))
     try {
         $mp = Get-MpPreference -ErrorAction Stop
         $defOk = @($mp.ExclusionPath | Where-Object { $_ -and $Root.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0
@@ -1114,7 +1150,7 @@ function Invoke-Heal {
         Ok ("Каналы: {0}/{1} OK" -f $probe.Passed, $probe.Total)
     } else {
         $issues.Add("каналы $($probe.Passed)/$($probe.Total)")
-        if (-not (Test-HappTunActive)) {
+        if (-not (Test-HappTunActive) -and (Test-BasicConnectivity)) {
             $next = Get-NextStrategy -Current $st.Strategy
             if ($next) {
                 Warn "Каналы не проходят - пробую стратегию '$next'"
@@ -1132,6 +1168,9 @@ function Invoke-Heal {
                     }
                 }
             } else { Warn 'Нет альтернативных стратегий для перебора' }
+        } elseif (-not (Test-HappTunActive)) {
+            Warn 'Нет базового интернета - смену стратегии пропускаю'
+            $issues.Add('нет базового интернета')
         } else {
             Warn 'Happ TUN активен - сбои каналов через VPN, стратегии не трогаю'
         }
@@ -1222,8 +1261,8 @@ function Show-Status {
     if ($wdPid) { $wdAlive = [bool](Get-Process -Id ([int]$wdPid) -ErrorAction SilentlyContinue) }
     Out-Console ('  Watchdog           : ' + $(if ($wdAlive) { 'PID ' + $wdPid } else { 'выключен' })) 'Gray'
     if ($state) { Out-Console ('  Автопилот          : ' + $state.CurrentStrategy + ' (' + $state.BestScore + '%) от ' + $state.UpdatedAt) 'Green' }
-    $taskXml = Get-AutostartTaskXml
-    Out-Console ('  Автозапуск         : ' + $(if ($taskXml) { 'вкл (задача)' } else { 'выкл' })) 'Gray'
+    $autoMode = Get-AutostartMode
+    Out-Console ('  Автозапуск         : ' + $(if ($autoMode -eq 'system') { 'вкл (SYSTEM)' } elseif ($autoMode) { 'вкл (при входе)' } else { 'выкл' })) 'Gray'
 }
 
 function Show-Menu {
