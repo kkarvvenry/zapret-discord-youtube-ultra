@@ -1005,10 +1005,15 @@ function Invoke-Update {
         # Stop the service first: winws2.exe locks bin\*.dll (e.g. cygwin1.dll)
         Info 'Останавливаю службу для замены файлов...'
         & sc.exe stop $ServiceName > $null 2>&1
+        & sc.exe stop WinDivert > $null 2>&1
         for ($i = 0; $i -lt 20; $i++) {
             if (-not (Get-Process winws2,winws -ErrorAction SilentlyContinue)) { break }
             Start-Sleep -Milliseconds 500
         }
+        # Snapshot bin: WinDivert.dll and WinDivert64.sys must stay the same version
+        $binBackup = Join-Path $env:TEMP ('zapret-bin-backup-' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $binBackup -Force | Out-Null
+        Copy-Item -Path (Join-Path $BinDir '*') -Destination $binBackup -Force -ErrorAction SilentlyContinue
         $copied = 0; $skipped = 0
         $failed = New-Object System.Collections.Generic.List[string]
         foreach ($f in $files) {
@@ -1028,6 +1033,13 @@ function Invoke-Update {
         }
         Ok ("Обновлено файлов: {0}, сохранено пользовательских: {1}" -f $copied, $skipped)
         if ($failed.Count -gt 0) { Warn ("Не удалось заменить: {0}" -f ($failed -join ', ')) }
+        if (@($failed | Where-Object { $_ -like 'bin\*' }).Count -gt 0) {
+            Warn 'bin занят - откатываю bin целиком, чтобы WinDivert.dll и WinDivert64.sys остались одной версии'
+            Get-ChildItem -LiteralPath $binBackup -File | ForEach-Object {
+                Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $BinDir $_.Name) -Force -ErrorAction SilentlyContinue
+            }
+        }
+        Remove-Item -LiteralPath $binBackup -Recurse -Force -ErrorAction SilentlyContinue
 
         # Load the new binaries and the new watchdog code
         $cur = (Get-ItemProperty -Path $RegPath -Name $RegValue -ErrorAction SilentlyContinue).$RegValue
