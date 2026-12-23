@@ -56,7 +56,7 @@ function Read-List([string]$path) {
 function Test-PrivateIp([string]$ip) {
     if ($ip -match '^:\d+$') { return $true }
     if ($ip -match ':') { return ($ip -match '^(::1|fe80:|fc|fd|::ffff:127\.)') }
-    $o = [System.Net.IPAddress]::Parse($ip).GetAddressBytes()
+    try { $o = [System.Net.IPAddress]::Parse($ip).GetAddressBytes() } catch { return $true }
     return ($o[0] -eq 10 -or $o[0] -eq 127 -or $o[0] -eq 0 -or
             ($o[0] -eq 172 -and $o[1] -ge 16 -and $o[1] -le 31) -or
             ($o[0] -eq 192 -and $o[1] -eq 168) -or
@@ -65,10 +65,13 @@ function Test-PrivateIp([string]$ip) {
 }
 
 function Get-HappEndpoints {
-    $procPids = @(Get-CimInstance Win32_Process -Filter "Name='xray.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.ExecutablePath -like '*FlyFrogLLC\Happ*' } |
-        ForEach-Object { $_.ProcessId })
-    if ($procPids.Count -eq 0) { return [PSCustomObject]@{ Ips = @(); Handshaking = $false } }
+    $xray = @(Get-CimInstance Win32_Process -Filter "Name='xray.exe'" -ErrorAction SilentlyContinue)
+    if ($xray.Count -eq 0) { return [PSCustomObject]@{ Ips = @(); Handshaking = $false } }
+    # Prefer the Happ install, fall back to any xray-core so IP learning
+    # survives Happ updates / new install locations
+    $happOnly = @($xray | Where-Object { $_.ExecutablePath -like '*FlyFrogLLC\Happ*' })
+    if ($happOnly.Count -gt 0) { $xray = $happOnly }
+    $procPids = @($xray | ForEach-Object { $_.ProcessId })
 
     $ips = New-Object System.Collections.Generic.List[string]
     $tcp = @(Get-NetTCPConnection -ErrorAction SilentlyContinue |

@@ -12,6 +12,7 @@ ultra/backup/original-service.json
 lists/windivert-happ-exclude.wf
 lists/ipset-exclude-user.txt
 lists/ipset-exclude-user.txt.happ
+lists/ipset-exclude-user.txt.happ.coarse-backup
 utils/happ-zapret-sync.log
 
 # Windows / editor leftovers

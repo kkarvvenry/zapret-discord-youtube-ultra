@@ -341,6 +341,10 @@ function Install-Strategy {
         if ($out -match 'CreateService SUCCESS') { $created = $true; break }
         Start-Sleep -Seconds 2
     }
+    if (-not $created) {
+        Err 'Не удалось создать службу zapret (см. ultra\ultra.log)'
+        return $false
+    }
 
     & reg.exe add $RegPath /v $RegValue /t REG_SZ /d "$($file.BaseName)" /f > $null 2>&1
 
@@ -533,11 +537,12 @@ function Invoke-Autopilot {
                                                      @{Expression='AvgMs';Descending=$false})
     }
 
-    $winner = $ranked[0]
-    if (-not (Install-Strategy -StrategyName $winner.Strategy -Quiet)) {
-        Err "Не удалось установить победителя '$($winner.Strategy)'"
-        return $null
+    $winner = $null
+    foreach ($cand in $ranked) {
+        if (Install-Strategy -StrategyName $cand.Strategy -Quiet) { $winner = $cand; break }
+        Warn ("Не удалось установить '{0}', пробую следующую" -f $cand.Strategy)
     }
+    if (-not $winner) { Err 'Не удалось установить ни одну стратегию'; return $null }
     $stateObj = [PSCustomObject]@{
         UpdatedAt       = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
         CurrentStrategy = $winner.Strategy
@@ -575,11 +580,10 @@ function Start-Watchdog {
         $p = Get-Process -Id ([int]$existing) -ErrorAction SilentlyContinue
         if ($p) { Warn "Watchdog уже запущен (PID $existing)"; return }
     }
-    # Keep the HKCU Run entry pointing at this copy of the script
-    $runVal = (Get-ItemProperty -Path $RunKey -Name $RunName -ErrorAction SilentlyContinue).$RunName
-    if ($runVal -and $runVal.IndexOf($PSCommandPath, [StringComparison]::OrdinalIgnoreCase) -lt 0) {
-        $cmd = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $PSCommandPath + '" -Command watchdog -Hidden'
-        New-ItemProperty -Path $RunKey -Name $RunName -Value $cmd -PropertyType String -Force | Out-Null
+    # Keep the scheduled-task autostart pointing at this copy of the script
+    $taskXml = Get-AutostartTaskXml
+    if ($taskXml -and $taskXml.IndexOf($PSCommandPath, [StringComparison]::OrdinalIgnoreCase) -lt 0) {
+        Set-Autostart -Mode 'on' | Out-Null
         Info 'Автозапуск обновлён под текущий путь'
     }
     $argLine = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $PSCommandPath +
@@ -730,26 +734,57 @@ function Get-NextStrategy {
 }
 
 # ---------------------------------------------------------------------------
-# Autostart (HKCU Run)
+# Autostart: scheduled task with highest privileges (HKCU Run cannot elevate)
 # ---------------------------------------------------------------------------
-$RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-$RunName = 'ZapretUltraWatchdog'
+$RunKey   = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+$RunName  = 'ZapretUltraWatchdog'
+$TaskName = 'ZapretUltraWatchdog'
+
+function Get-AutostartTaskXml {
+    $xml = & schtasks.exe /Query /TN $TaskName /XML 2>$null
+    if ($LASTEXITCODE -ne 0) { return $null }
+    return ($xml | Out-String)
+}
 
 function Set-Autostart {
     param([ValidateSet('on','off','status')][string]$Mode = 'status')
-    $val = (Get-ItemProperty -Path $RunKey -Name $RunName -ErrorAction SilentlyContinue).$RunName
+    $legacy = (Get-ItemProperty -Path $RunKey -Name $RunName -ErrorAction SilentlyContinue).$RunName
     switch ($Mode) {
         'on' {
-            $cmd = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $PSCommandPath + '" -Command watchdog -Hidden'
-            New-ItemProperty -Path $RunKey -Name $RunName -Value $cmd -PropertyType String -Force | Out-Null
-            Ok 'Автозапуск watchdog включён'
+            $esc = { param($s) [Security.SecurityElement]::Escape($s) }
+            $userId  = & $esc "$env:USERDOMAIN\$env:USERNAME"
+            $argLine = & $esc ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $PSCommandPath + '" -Command watchdog -Hidden')
+            $taskXml = @"
+<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>$userId</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Hidden>true</Hidden>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>powershell.exe</Command><Arguments>$argLine</Arguments></Exec></Actions>
+</Task>
+"@
+            $tmp = Join-Path $env:TEMP ('zapret-task-' + [guid]::NewGuid().ToString('N') + '.xml')
+            [IO.File]::WriteAllText($tmp, $taskXml, [Text.Encoding]::Unicode)
+            try { & schtasks.exe /Create /F /TN $TaskName /XML $tmp > $null 2>&1 } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+            if ($LASTEXITCODE -ne 0) { Err 'Не удалось создать задачу автозапуска'; return }
+            if ($legacy) { Remove-ItemProperty -Path $RunKey -Name $RunName -ErrorAction SilentlyContinue }
+            Ok 'Автозапуск включён (задача планировщика, права администратора)'
         }
         'off' {
-            Remove-ItemProperty -Path $RunKey -Name $RunName -ErrorAction SilentlyContinue
-            Ok 'Автозапуск watchdog выключен'
+            & schtasks.exe /Delete /F /TN $TaskName > $null 2>&1
+            if ($legacy) { Remove-ItemProperty -Path $RunKey -Name $RunName -ErrorAction SilentlyContinue }
+            Ok 'Автозапуск выключен'
         }
         'status' {
-            if ($val) { Info "Автозапуск: ВКЛЮЧЁН" } else { Info 'Автозапуск: ВЫКЛЮЧЕН' }
+            if (Get-AutostartTaskXml) { Info 'Автозапуск: ВКЛЮЧЁН (задача планировщика)' }
+            elseif ($legacy) { Info 'Автозапуск: старый Run-ключ без прав админа - включи заново' }
+            else { Info 'Автозапуск: ВЫКЛЮЧЕН' }
         }
     }
 }
@@ -769,7 +804,7 @@ function Invoke-Diagnose {
     Add ('Service   : ' + $st.ServiceStatus)
     Add ('WinDivert : ' + $st.WinDivert)
     Add ('winws2    : ' + $st.WinwsCount + ' (' + $st.WinwsPids + ')')
-    Add ('Happ sync : ' + $st.HappSync)
+    Add ('Happ sync : ' + $(if (Test-HappSyncAlive) { "ULTRA (pid $(Get-Content $HappPidFile))" } elseif ($st.HappSync) { 'legacy' } else { 'off' }))
     Add ('Watchdog  : ' + $(if (Test-Path $PidFile) { 'pid ' + (Get-Content $PidFile) } else { 'off' }))
     Add ''
     Add '--- Checks ---'
@@ -790,8 +825,8 @@ function Invoke-Diagnose {
     $tunI = @(Get-HappTunIndex); $wfI = @(Get-HappWfIndex)
     Add ('Happ TUN ifIdx       : ' + $(if ($tunI.Count) { $tunI -join ',' } else { 'not active' }))
     Add ('Happ filter ifIdx    : ' + $(if ($wfI.Count) { $wfI -join ',' } else { '(none)' }))
-    $runVal = (Get-ItemProperty -Path $RunKey -Name $RunName -ErrorAction SilentlyContinue).$RunName
-    Add ('Autostart entry      : ' + $(if (-not $runVal) { 'off' } elseif ($runVal.IndexOf($PSCommandPath, [StringComparison]::OrdinalIgnoreCase) -ge 0) { 'OK (текущий путь)' } else { 'STALE (старый путь)' }))
+    $taskXml = Get-AutostartTaskXml
+    Add ('Autostart task       : ' + $(if (-not $taskXml) { 'off' } elseif ($taskXml.IndexOf($PSCommandPath, [StringComparison]::OrdinalIgnoreCase) -ge 0) { 'OK (текущий путь)' } else { 'STALE (старый путь)' }))
     try {
         $mp = Get-MpPreference -ErrorAction Stop
         $defOk = @($mp.ExclusionPath | Where-Object { $_ -and $Root.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0
@@ -1152,8 +1187,8 @@ function Show-Status {
     if ($wdPid) { $wdAlive = [bool](Get-Process -Id ([int]$wdPid) -ErrorAction SilentlyContinue) }
     Out-Console ('  Watchdog           : ' + $(if ($wdAlive) { 'PID ' + $wdPid } else { 'выключен' })) 'Gray'
     if ($state) { Out-Console ('  Автопилот          : ' + $state.CurrentStrategy + ' (' + $state.BestScore + '%) от ' + $state.UpdatedAt) 'Green' }
-    $as = (Get-ItemProperty -Path $RunKey -Name $RunName -ErrorAction SilentlyContinue).$RunName
-    Out-Console ('  Автозапуск         : ' + $(if ($as) { 'вкл' } else { 'выкл' })) 'Gray'
+    $taskXml = Get-AutostartTaskXml
+    Out-Console ('  Автозапуск         : ' + $(if ($taskXml) { 'вкл (задача)' } else { 'выкл' })) 'Gray'
 }
 
 function Show-Menu {
@@ -1193,8 +1228,8 @@ function Show-Menu {
                 if ($wd -and (Get-Process -Id ([int]$wd) -ErrorAction SilentlyContinue)) { Stop-Watchdog } else { Start-Watchdog }
             }
             '5' {
-                $as = (Get-ItemProperty -Path $RunKey -Name $RunName -ErrorAction SilentlyContinue).$RunName
-                Set-Autostart -Mode $(if ($as) { 'off' } else { 'on' })
+                $taskXml = Get-AutostartTaskXml
+                Set-Autostart -Mode $(if ($taskXml) { 'off' } else { 'on' })
             }
             '6' { Invoke-Diagnose }
             '7' { Invoke-Restore }
