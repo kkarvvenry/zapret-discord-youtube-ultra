@@ -2,6 +2,8 @@
 ultra/*.log
 ultra/*.pid
 ultra/.ultra-lock
+ultra/.happ-ifidx-applied
+ultra/diagnostics.txt
 ultra/state.json
 ultra/backup/service-*.json
 

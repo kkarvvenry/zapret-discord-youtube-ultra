@@ -33,6 +33,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File ultra\zapret-ultra.ps1 diagn
 | `watchdog-start` / `watchdog-stop` | Самолечение сервиса, при повторных сбоях — смена стратегии с откатом |
 | `autostart -Strategy on\|off` | Автозапуск watchdog через `HKCU\...\Run` |
 | `diagnose` | Диагностика окружения |
+| `heal` | Разово найти и вылечить проблемы: сервис (+recovery в Windows), Happ sync/фильтр, DNS, каналы; при необходимости сменить стратегию с откатом |
+| `setup` | Развернуть на новой машине: проверить файлы и архитектуру, поставить стратегию по умолчанию, поднять Happ-слой (если он есть), при необходимости прогнать автопилот, включить watchdog и автозапуск, финальная проверка |
 | `restore` | Откат к исходному сервису из `ultra\backup\original-service.json` |
 | `log` | Последние строки `ultra\ultra.log` |
 | `happ-sync-start` / `stop` / `restore` | Управление заменой `utils\happ-zapret-sync.ps1` |
@@ -70,6 +72,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File ultra\zapret-ultra.ps1 diagn
 `happ-sync.ps1` **никогда не перезапускает zapret сам**. Если индекс TUN изменился,
 применить новый фильтр можно вручную: `happ-filter-apply`
 (безопасно: рестарт не рвёт TLS через TUN).
+
+## Перенос на другую машину
+
+1. Скопируй папку целиком (путь без кириллицы и без OneDrive).
+2. От имени администратора запусти:
+   ```
+   powershell -NoProfile -ExecutionPolicy Bypass -File ultra\zapret-ultra.ps1 setup
+   ```
+3. `setup` сам поставит службу с актуальными путями (даже если служба от старой папки уже существует), включит watchdog и автозапуск, а если каналы не проходят и VPN выключен — прогонит автопилот.
+
+Требования: Windows 10/11 **x64**, PowerShell 5.1+, права администратора. Для честного подбора стратегии выключи сторонний VPN. Если Defender ругается на `winws2.exe`/`WinDivert` — добавь папку в исключения (`Add-MpPreference -ExclusionPath "<папка>"`).
 
 ## Автопилот и Happ
 

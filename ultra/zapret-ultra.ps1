@@ -13,7 +13,7 @@ param(
     [ValidateSet('status', 'probe', 'autopilot', 'install', 'watchdog', 'watchdog-start',
                  'watchdog-stop', 'diagnose', 'restore', 'menu', 'autostart', 'log',
                  'happ-sync-start', 'happ-sync-stop', 'happ-sync-restore',
-                 'happ-filter-apply')]
+                 'happ-filter-apply', 'heal', 'setup')]
     [string]$Command = 'menu',
     [string]$Strategy,
     [int]$Timeout = 4,
@@ -26,6 +26,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+# Consistent UTF-8 output on any locale / console
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
+try { $OutputEncoding = [System.Text.Encoding]::UTF8 } catch { }
 
 # ---------------------------------------------------------------------------
 # Paths and globals
@@ -56,6 +60,7 @@ foreach ($dir in @($UltraDir, $BackupDir)) {
 
 $script:Hidden = [bool]$Hidden
 $script:NoColor = [bool]$NoColor
+$TimeoutSec = $Timeout
 
 # ---------------------------------------------------------------------------
 # Logging / console helpers
@@ -152,6 +157,19 @@ function Resolve-Strategy {
     }
     if ($candidates.Count -eq 0) { throw "Стратегия '$Name' не найдена в $Root" }
     return $candidates[0]
+}
+
+function Get-DefaultStrategy {
+    # Portable default: 'general (ALT)' when present, else stock 'general',
+    # else the first available strategy. Never hardcode names that may be
+    # absent in another build of the package.
+    $list = @(Get-StrategyList)
+    if ($list.Count -eq 0) { throw 'В папке нет ни одной стратегии (*.bat)' }
+    foreach ($name in @('general (ALT)', 'general')) {
+        $hit = $list | Where-Object { $_.BaseName -eq $name } | Select-Object -First 1
+        if ($hit) { return $hit.BaseName }
+    }
+    return $list[0].BaseName
 }
 
 function Get-ZapretStatus {
@@ -550,6 +568,13 @@ function Start-Watchdog {
         $p = Get-Process -Id ([int]$existing) -ErrorAction SilentlyContinue
         if ($p) { Warn "Watchdog уже запущен (PID $existing)"; return }
     }
+    # Keep the HKCU Run entry pointing at this copy of the script
+    $runVal = (Get-ItemProperty -Path $RunKey -Name $RunName -ErrorAction SilentlyContinue).$RunName
+    if ($runVal -and $runVal.IndexOf($PSCommandPath, [StringComparison]::OrdinalIgnoreCase) -lt 0) {
+        $cmd = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $PSCommandPath + '" -Command watchdog -Hidden'
+        New-ItemProperty -Path $RunKey -Name $RunName -Value $cmd -PropertyType String -Force | Out-Null
+        Info 'Автозапуск обновлён под текущий путь'
+    }
     $argLine = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $PSCommandPath +
                '" -Command watchdog -Hidden -IntervalSec ' + $IntervalSec + ' -ProbeEvery ' + $ProbeEvery
     $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $argLine -WindowStyle Hidden -PassThru
@@ -591,6 +616,10 @@ function Run-WatchdogLoop {
             $st = Get-ZapretStatus
             $happReload = Get-HappRecentReload
             $tunActive = Test-HappTunActive
+            if ($tunActive) {
+                try { Repair-HappSync -Quiet }
+                catch { Write-UltraLog ('Happ sync repair error: ' + $_.Exception.Message) }
+            }
 
             if (-not $st.Healthy) {
                 if ($tunActive) {
@@ -616,7 +645,7 @@ function Run-WatchdogLoop {
                         Warn "zapret нездоров (service=$($st.ServiceStatus), winws=$($st.WinwsCount)), перезапускаю..."
                         if ($st.ServiceStatus -eq 'NOT_INSTALLED') {
                             $cur = (Get-ItemProperty -Path $RegPath -Name $RegValue -ErrorAction SilentlyContinue).$RegValue
-                            if (-not $cur) { $cur = 'general (ALT)' }
+                            if (-not $cur) { $cur = Get-DefaultStrategy }
                             Install-Strategy -StrategyName $cur -Quiet | Out-Null
                         } else {
                             & sc.exe start $ServiceName > $null 2>&1
@@ -739,6 +768,20 @@ function Invoke-Diagnose {
     Add ('Hosts youtube entry  : ' + $(if ((Select-String -LiteralPath $hosts -Pattern 'youtube\.com|youtu\.be' -Quiet -ErrorAction SilentlyContinue)) { 'FOUND (may break YouTube)' } else { 'OK' }))
     Add ('Cyrillic path        : ' + $(if ($Root -match '[а-яА-ЯёЁ]') { 'YES (move to ASCII path)' } else { 'OK' }))
     Add ('OneDrive path        : ' + $(if ($env:OneDrive -and $Root.StartsWith($env:OneDrive, [StringComparison]::OrdinalIgnoreCase)) { 'YES (move)' } else { 'OK' }))
+    Add ('OS / arch            : ' + [Environment]::OSVersion.VersionString + '  ' + $env:PROCESSOR_ARCHITECTURE)
+    Add ('PowerShell           : ' + $PSVersionTable.PSVersion)
+    Add ('Service BinPath      : ' + $(if ($st.BinPath) { $st.BinPath } else { '(none)' }))
+    Add ('BinPath matches root : ' + $(if (-not $st.BinPath -or $st.BinPath.IndexOf($Root, [StringComparison]::OrdinalIgnoreCase) -ge 0) { 'OK' } else { 'MISMATCH (переустанови стратегию)' }))
+    $tunI = @(Get-HappTunIndex); $wfI = @(Get-HappWfIndex)
+    Add ('Happ TUN ifIdx       : ' + $(if ($tunI.Count) { $tunI -join ',' } else { 'not active' }))
+    Add ('Happ filter ifIdx    : ' + $(if ($wfI.Count) { $wfI -join ',' } else { '(none)' }))
+    $runVal = (Get-ItemProperty -Path $RunKey -Name $RunName -ErrorAction SilentlyContinue).$RunName
+    Add ('Autostart entry      : ' + $(if (-not $runVal) { 'off' } elseif ($runVal.IndexOf($PSCommandPath, [StringComparison]::OrdinalIgnoreCase) -ge 0) { 'OK (текущий путь)' } else { 'STALE (старый путь)' }))
+    try {
+        $mp = Get-MpPreference -ErrorAction Stop
+        $defOk = @($mp.ExclusionPath | Where-Object { $_ -and $Root.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0
+        Add ('Defender exclusion   : ' + $(if ($defOk) { 'OK' } else { 'MISSING (Add-MpPreference -ExclusionPath "' + $Root + '")' }))
+    } catch { Add 'Defender exclusion   : (Defender недоступен)' }
     $conflicts = @()
     foreach ($n in @('GoodbyeDPI','discordfix_zapret','winws1','winws2','AdguardSvc','Killer','SmartByte')) {
         if (Get-Service -Name $n -ErrorAction SilentlyContinue) { $conflicts += $n }
@@ -800,6 +843,7 @@ function Invoke-Restore {
 $OldHappSync = Join-Path $UtilsDir 'happ-zapret-sync.ps1'
 $NewHappSync = Join-Path $UltraDir 'happ-sync.ps1'
 $HappPidFile = Join-Path $UltraDir 'happ-sync.pid'
+$HappMarker  = Join-Path $UltraDir '.happ-ifidx-applied'
 
 function Start-UltraHappSync {
     if (-not (Test-Path -LiteralPath $NewHappSync)) { throw "Не найден $NewHappSync" }
@@ -852,6 +896,213 @@ function Restore-OldHappSync {
 }
 
 # ---------------------------------------------------------------------------
+# Happ sync self-healing (used by watchdog)
+# ---------------------------------------------------------------------------
+function Get-HappTunIndex {
+    @(Get-NetAdapter -ErrorAction SilentlyContinue |
+        Where-Object { $_.Status -eq 'Up' -and
+                       ($_.IfDesc -like '*Happ Tunnel*' -or $_.Name -like 'happ-xray*') } |
+        ForEach-Object { $_.InterfaceIndex } | Sort-Object -Unique)
+}
+
+function Get-HappWfIndex {
+    if (-not (Test-Path -LiteralPath $HappWfFile)) { return @() }
+    $idx = foreach ($line in (Get-Content -LiteralPath $HappWfFile -ErrorAction SilentlyContinue)) {
+        if ($line -match 'ifIdx\s*!=\s*(\d+)') { [int]$Matches[1] }
+    }
+    @($idx | Sort-Object -Unique)
+}
+
+function Test-HappSyncAlive {
+    $pidVal = Get-Content -LiteralPath $HappPidFile -ErrorAction SilentlyContinue
+    if (-not $pidVal) { return $false }
+    return [bool](Get-Process -Id ([int]$pidVal) -ErrorAction SilentlyContinue)
+}
+
+function Repair-HappSync {
+    # Self-heal the Happ layer: the sync process can die and the WinDivert
+    # exclusion filter can go stale (old TUN ifIdx), which makes zapret
+    # desync the VPN traffic and breaks every TLS connection.
+    param([switch]$Quiet)
+    $tunIdx = @(Get-HappTunIndex)
+    if ($tunIdx.Count -eq 0) { return }
+    if (-not (Test-HappSyncAlive)) {
+        Write-UltraLog 'Happ sync: процесс не найден, перезапуск'
+        Start-UltraHappSync | Out-Null
+    }
+    $deadline = (Get-Date).AddSeconds(30)
+    while ($true) {
+        $wfIdx = @(Get-HappWfIndex)
+        $missing = @($tunIdx | Where-Object { $wfIdx -notcontains $_ })
+        if ($missing.Count -eq 0) { break }
+        if ((Get-Date) -gt $deadline) {
+            Write-UltraLog ("Happ sync: фильтр устарел (TUN={0}, wf={1}), обновить не удалось" -f ($tunIdx -join ','), ($wfIdx -join ','))
+            return
+        }
+        Start-Sleep -Seconds 2
+    }
+    $sig = (@(Get-HappWfIndex) -join ',')
+    $applied = ''
+    if (Test-Path -LiteralPath $HappMarker) { $applied = ((Get-Content -LiteralPath $HappMarker -Raw) + '').Trim() }
+    if ($sig -ne $applied) {
+        $cur = (Get-ItemProperty -Path $RegPath -Name $RegValue -ErrorAction SilentlyContinue).$RegValue
+        if (-not $cur) { $cur = Get-DefaultStrategy }
+        Install-Strategy -StrategyName $cur -Quiet | Out-Null
+        Set-Content -LiteralPath $HappMarker -Value $sig -Encoding ASCII
+        Write-UltraLog ("Happ sync: фильтр изменён (ifIdx={0}), стратегия {1} переустановлена" -f $sig, $cur)
+        if (-not $Quiet) { Ok "Happ sync вылечен: фильтр ifIdx=$sig применён" }
+    }
+}
+
+# ---------------------------------------------------------------------------
+# One-shot heal: diagnose everything, fix what can be fixed safely
+# ---------------------------------------------------------------------------
+function Invoke-Heal {
+    Assert-Admin
+    Out-Console '=== ZAPRET ULTRA: АВТОЛЕЧЕНИЕ ===' 'Cyan'
+    $issues = New-Object System.Collections.Generic.List[string]
+
+    # 1. Service + Windows-level recovery actions
+    $st = Get-ZapretStatus
+    if ($st.BinPath -and $st.BinPath.IndexOf($Root, [StringComparison]::OrdinalIgnoreCase) -lt 0) {
+        $issues.Add('служба указывает на другой путь')
+        Warn ("Служба zapret указывает на чужой путь: {0} - переустанавливаю" -f $st.BinPath)
+        $def = if ($st.Strategy) { $st.Strategy } else { Get-DefaultStrategy }
+        Install-Strategy -StrategyName $def -Quiet | Out-Null
+        $st = Get-ZapretStatus
+    }
+    if (-not $st.Healthy) {
+        $issues.Add("zapret: service=$($st.ServiceStatus) winws=$($st.WinwsCount)")
+        Warn ("zapret нездоров (service={0}, winws={1}) - перезапускаю" -f $st.ServiceStatus, $st.WinwsCount)
+        if ($st.ServiceStatus -eq 'NOT_INSTALLED') {
+            $cur = (Get-ItemProperty -Path $RegPath -Name $RegValue -ErrorAction SilentlyContinue).$RegValue
+            if (-not $cur) { $cur = Get-DefaultStrategy }
+            Install-Strategy -StrategyName $cur -Quiet | Out-Null
+        } else {
+            & sc.exe stop $ServiceName > $null 2>&1
+            Start-Sleep -Seconds 2
+            & sc.exe start $ServiceName > $null 2>&1
+        }
+        Start-Sleep -Seconds 2
+        $st = Get-ZapretStatus
+    }
+    if ($st.Healthy) { Ok 'Сервис zapret: OK' } else { Err 'Сервис zapret: не удалось поднять автоматически' }
+    if ($st.ServiceStatus -ne 'NOT_INSTALLED') {
+        & sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/10000/restart/30000 > $null 2>&1
+        Ok 'Восстановление службы Windows настроено (restart при падении)'
+    }
+
+    # 2. Happ layer: sync process + filter freshness
+    $tunIdx = @(Get-HappTunIndex)
+    if ($tunIdx.Count -gt 0) {
+        $aliveBefore = Test-HappSyncAlive
+        $wfBefore = (@(Get-HappWfIndex) -join ',')
+        Repair-HappSync
+        $wfAfter = @(Get-HappWfIndex)
+        if (-not $aliveBefore) { $issues.Add('happ-sync был не запущен') }
+        if ($wfBefore -ne ($wfAfter -join ',')) { $issues.Add("фильтр Happ: $wfBefore -> $($wfAfter -join ',')") }
+        $missing = @($tunIdx | Where-Object { $wfAfter -notcontains $_ })
+        if ($missing.Count -eq 0) { Ok ("Happ sync: OK (TUN ifIdx={0})" -f ($tunIdx -join ',')) }
+        else { Err ('Happ sync: фильтр не содержит ifIdx ' + ($missing -join ',')) }
+    } else {
+        Info 'Happ TUN не активен - слой Happ пропущен'
+    }
+
+    # 3. DNS
+    if (@(Resolve-DnsName 'youtube.com' -QuickTimeout -ErrorAction SilentlyContinue).Count -gt 0) {
+        Ok 'DNS: OK'
+    } else {
+        $issues.Add('DNS не отвечает')
+        Err 'DNS: не отвечает (проверь DNS адаптера или Happ)'
+    }
+
+    # 4. Channels / strategy
+    $probe = Invoke-Probe -Names $WatchTargetNames -TimeoutSec $TimeoutSec -Retries 0 -Quiet
+    if ($probe.Score -ge 100) {
+        Ok ("Каналы: {0}/{1} OK" -f $probe.Passed, $probe.Total)
+    } else {
+        $issues.Add("каналы $($probe.Passed)/$($probe.Total)")
+        if (-not (Test-HappTunActive)) {
+            $next = Get-NextStrategy -Current $st.Strategy
+            if ($next) {
+                Warn "Каналы не проходят - пробую стратегию '$next'"
+                if (Install-Strategy -StrategyName $next -Quiet) {
+                    Start-Sleep -Seconds 2
+                    $p2 = Invoke-Probe -Names $WatchTargetNames -TimeoutSec $TimeoutSec -Retries 0 -Quiet
+                    if ($p2.Score -gt $probe.Score) {
+                        Ok ("Помогло: '{0}' ({1}/{2})" -f $next, $p2.Passed, $p2.Total)
+                        $state = Get-State
+                        if ($state) { $state.CurrentStrategy = $next; Save-State $state }
+                    } else {
+                        Warn ("Не помогло - откатываюсь к '{0}'" -f $st.Strategy)
+                        Install-Strategy -StrategyName $st.Strategy -Quiet | Out-Null
+                        $issues.Add('смена стратегии не помогла')
+                    }
+                }
+            } else { Warn 'Нет альтернативных стратегий для перебора' }
+        } else {
+            Warn 'Happ TUN активен - сбои каналов через VPN, стратегии не трогаю'
+        }
+    }
+
+    if ($issues.Count -eq 0) { Ok 'Итог: всё здорово, лечить нечего' }
+    else { Warn ('Итог: обнаружено/исправлено - ' + (($issues | Select-Object -Unique) -join '; ')) }
+}
+
+# ---------------------------------------------------------------------------
+# Setup on a fresh machine: bootstrap everything with sane defaults
+# ---------------------------------------------------------------------------
+function Invoke-Setup {
+    Assert-Admin
+    Out-Console '=== ZAPRET ULTRA: НАСТРОЙКА ===' 'Cyan'
+    Info ([Environment]::OSVersion.VersionString + '  ' + $env:PROCESSOR_ARCHITECTURE + '  PowerShell ' + $PSVersionTable.PSVersion)
+    if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') {
+        Warn 'ARM64: драйвер WinDivert собран под x64 и может не загрузиться - проверь после установки'
+    }
+    $missing = @()
+    foreach ($f in @($ExePath, (Join-Path $BinDir 'WinDivert.dll'), (Join-Path $BinDir 'WinDivert64.sys'))) {
+        if (-not (Test-Path -LiteralPath $f)) { $missing += (Split-Path -Leaf $f) }
+    }
+    if ($missing.Count -gt 0) { throw ('Не хватает файлов в bin: ' + ($missing -join ', ')) }
+
+    # 1. Service / strategy
+    $st = Get-ZapretStatus
+    if ($st.ServiceStatus -eq 'NOT_INSTALLED' -or
+        ($st.BinPath -and $st.BinPath.IndexOf($Root, [StringComparison]::OrdinalIgnoreCase) -lt 0)) {
+        $def = Get-DefaultStrategy
+        Info "Ставлю стратегию по умолчанию: '$def'"
+        Install-Strategy -StrategyName $def -Quiet | Out-Null
+    } elseif (-not $st.Healthy) {
+        Invoke-Heal
+    }
+
+    # 2. Happ layer only if Happ is present
+    if (@(Get-HappTunIndex).Count -gt 0 -or (Get-Process Happ,xray -ErrorAction SilentlyContinue)) {
+        if (-not (Test-HappSyncAlive)) { Start-UltraHappSync }
+    } else {
+        Info 'Happ не обнаружен - слой VPN пропущен'
+    }
+
+    # 3. Channels: autopilot only when the result is meaningful (no VPN TUN)
+    $p = Invoke-Probe -Names $CoreTargetNames -TimeoutSec $TimeoutSec -Retries 0 -Quiet
+    if ($p.Score -lt 100) {
+        if (Test-HappTunActive) {
+            Warn ("Каналы {0}/{1}, но активен Happ TUN - автопилот недостоверен, отключи VPN и запусти autopilot" -f $p.Passed, $p.Total)
+        } else {
+            Warn ("Каналы {0}/{1} - запускаю автопилот" -f $p.Passed, $p.Total)
+            Invoke-Autopilot | Out-Null
+        }
+    }
+
+    # 4. Watchdog + autostart
+    if (-not (Test-Path -LiteralPath $PidFile)) { Start-Watchdog }
+    Set-Autostart -Mode 'on'
+
+    # 5. Final verification
+    Invoke-Heal
+}
+
+# ---------------------------------------------------------------------------
 # Status / Menu
 # ---------------------------------------------------------------------------
 function Show-Status {
@@ -862,7 +1113,9 @@ function Show-Status {
     Out-Console ('  WinDivert          : ' + $st.WinDivert) 'Gray'
     Out-Console ('  winws2 процесс      : ' + $st.WinwsCount + ' PID ' + $st.WinwsPids) 'Gray'
     Out-Console ('  Стратегия          : ' + $(if ($st.Strategy) { $st.Strategy } else { '(none)' })) 'Yellow'
-    $hs = if (Test-Path -LiteralPath $HappPidFile) { 'ULTRA (PID ' + (Get-Content $HappPidFile) + ')' }
+    $tunIdx = @(Get-HappTunIndex); $wfIdx = @(Get-HappWfIndex)
+    $wfStale = ($tunIdx.Count -gt 0 -and @($tunIdx | Where-Object { $wfIdx -notcontains $_ }).Count -gt 0)
+    $hs = if (Test-HappSyncAlive) { 'ULTRA (PID ' + (Get-Content $HappPidFile) + $(if ($wfStale) { ', ФИЛЬТР УСТАРЕЛ' } else { ', фильтр ok' }) + ')' }
           elseif ($st.HappSync) { 'старый (DebounceSec=0)' } else { 'не запущен' }
     Out-Console ('  Happ sync          : ' + $hs) 'Gray'
     Out-Console ('  Watchdog           : ' + $(if (Test-Path $PidFile) { 'PID ' + (Get-Content $PidFile) } else { 'выключен' })) 'Gray'
@@ -885,6 +1138,8 @@ function Show-Menu {
         Out-Console '  8. Последние строки лога' 'White'
         Out-Console ('  9. Happ sync: ' + $(if (Test-Path -LiteralPath $HappPidFile) { 'вернуть старый' } else { 'включить ULTRA' })) 'White'
         Out-Console ' 10. Применить фильтр Happ (перезапуск zapret)' 'White'
+        Out-Console ' 11. Автолечение (heal)' 'White'
+        Out-Console ' 12. Настройка на новой машине (setup)' 'White'
         Out-Console '  0. Выход' 'White'
         $choice = Read-Host '  Выберите пункт'
         switch ($choice) {
@@ -912,7 +1167,9 @@ function Show-Menu {
             '7' { Invoke-Restore }
             '8' { if (Test-Path $LogFile) { Get-Content -LiteralPath $LogFile -Tail 30 } else { Info 'Лог пуст' } }
             '9' { if (Test-Path -LiteralPath $HappPidFile) { Restore-OldHappSync } else { Start-UltraHappSync } }
-            '10' { $cur = (Get-ItemProperty -Path $RegPath -Name $RegValue -ErrorAction SilentlyContinue).$RegValue; Install-Strategy -StrategyName $(if ($cur) { $cur } else { 'general (ALT)' }) }
+            '10' { $cur = (Get-ItemProperty -Path $RegPath -Name $RegValue -ErrorAction SilentlyContinue).$RegValue; Install-Strategy -StrategyName $(if ($cur) { $cur } else { Get-DefaultStrategy }) }
+            '11' { Invoke-Heal }
+            '12' { Invoke-Setup }
             '0' { return }
             default { Warn 'Неверный пункт меню' }
         }
@@ -942,9 +1199,11 @@ switch ($Command) {
         Assert-Admin
         if (-not (Test-Path -LiteralPath $HappWfFile)) { throw "Нет файла фильтра: $HappWfFile" }
         $cur = (Get-ItemProperty -Path $RegPath -Name $RegValue -ErrorAction SilentlyContinue).$RegValue
-        if (-not $cur) { $cur = 'general (ALT)' }
+        if (-not $cur) { $cur = Get-DefaultStrategy }
         Info "Применяю WinDivert-фильтр Happ для стратегии '$cur'..."
         Install-Strategy -StrategyName $cur
     }
+    'heal'          { Invoke-Heal }
+    'setup'         { Invoke-Setup }
     'menu'          { Assert-Admin; Show-Menu }
 }
