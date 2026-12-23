@@ -13,7 +13,7 @@ param(
     [ValidateSet('status', 'probe', 'autopilot', 'install', 'watchdog', 'watchdog-start',
                  'watchdog-stop', 'diagnose', 'restore', 'menu', 'autostart', 'log',
                  'happ-sync-start', 'happ-sync-stop', 'happ-sync-restore',
-                 'happ-filter-apply', 'heal', 'setup', 'report', 'update-check')]
+                 'happ-filter-apply', 'heal', 'setup', 'report', 'update-check', 'update')]
     [string]$Command = 'menu',
     [string]$Strategy,
     [int]$Timeout = 4,
@@ -21,6 +21,8 @@ param(
     [int]$MaxStrategies = 8,
     [int]$IntervalSec = 30,
     [int]$ProbeEvery = 4,
+    [switch]$Yes,
+    [switch]$DryRun,
     [switch]$Hidden,
     [switch]$NoColor
 )
@@ -925,15 +927,19 @@ function ConvertTo-Ver {
 }
 
 function Invoke-UpdateCheck {
-    param([switch]$Quiet)
+    param([switch]$Quiet, [string]$Tag)
     $local = Get-LocalVersion
     $latestTag = ''
     $url = ''
+    $assetUrl = ''
     try {
-        $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/kkarvvenry/zapret-discord-youtube-ultra/releases/latest' `
-            -Headers @{ 'User-Agent' = 'zapret-ultra' } -TimeoutSec 10
+        $api = if ($Tag) { "https://api.github.com/repos/kkarvvenry/zapret-discord-youtube-ultra/releases/tags/$Tag" }
+               else { 'https://api.github.com/repos/kkarvvenry/zapret-discord-youtube-ultra/releases/latest' }
+        $rel = Invoke-RestMethod -Uri $api -Headers @{ 'User-Agent' = 'zapret-ultra' } -TimeoutSec 10
         $latestTag = $rel.tag_name
         $url = $rel.html_url
+        $asset = @($rel.assets | Where-Object { $_.name -like '*.zip' } | Select-Object -First 1)
+        if ($asset) { $assetUrl = $asset[0].browser_download_url }
     } catch {
         if (-not $Quiet) { Warn 'Не удалось проверить обновления (нет сети или лимит GitHub API)' }
         return $null
@@ -952,7 +958,75 @@ function Invoke-UpdateCheck {
         Write-UltraLog ("Update available: local=$local latest=$latestTag $url")
         Write-UltraEvent ("Доступно обновление ZAPRET ULTRA: $latestTag ($url)") 'Information' 1001
     }
-    return [PSCustomObject]@{ Local = $local; Latest = $latestTag; Newer = $newer; Url = $url }
+    return [PSCustomObject]@{ Local = $local; Latest = $latestTag; Newer = $newer; Url = $url; AssetUrl = $assetUrl }
+}
+
+function Invoke-Update {
+    param([switch]$Yes, [switch]$DryRun, [string]$Tag)
+    $chk = Invoke-UpdateCheck -Tag $Tag
+    if (-not $chk) { return }
+    if (-not $chk.Newer -and -not $Tag) { Ok 'Обновление не требуется'; return }
+    if (-not $chk.AssetUrl) { Err 'В последнем релизе нет zip-архива'; return }
+    if (-not $Yes) {
+        $ans = Read-Host ("Обновить {0} -> {1}? (Y/N)" -f $chk.Local, $chk.Latest)
+        if ($ans -notmatch '^(y|Y|д|Д)') { Info 'Отменено'; return }
+    }
+
+    $tmp = Join-Path $env:TEMP ('zapret-update-' + [guid]::NewGuid().ToString('N'))
+    $zip = Join-Path $env:TEMP ('zapret-update-' + [guid]::NewGuid().ToString('N') + '.zip')
+    try {
+        Info "Скачиваю $($chk.Latest)..."
+        Invoke-WebRequest -Uri $chk.AssetUrl -OutFile $zip -UseBasicParsing -TimeoutSec 120
+        Expand-Archive -LiteralPath $zip -DestinationPath $tmp -Force
+
+        # Release archives have files at the root; tolerate a single top folder
+        $src = $tmp
+        if (-not (Test-Path (Join-Path $src 'ultra\zapret-ultra.ps1'))) {
+            $sub = @(Get-ChildItem -LiteralPath $tmp -Directory)
+            if ($sub.Count -eq 1 -and (Test-Path (Join-Path $sub[0].FullName 'ultra\zapret-ultra.ps1'))) { $src = $sub[0].FullName }
+        }
+        foreach ($must in @('ultra\zapret-ultra.ps1', 'bin\winws2.exe')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $src $must))) { throw "Архив неполный: нет $must" }
+        }
+
+        # User data that must survive an update
+        $preserve = @(
+            'lists\ipset-exclude-user.txt', 'lists\ipset-exclude-user.txt.happ',
+            'lists\ipset-exclude-user.txt.happ.seen', 'lists\ipset-exclude-user.txt.happ.coarse-backup',
+            'lists\ipset-exclude-user.txt.manual',
+            'lists\list-general-user.txt', 'lists\list-exclude-user.txt',
+            'ultra\state.json', 'ultra\.happ-ifidx-applied', 'ultra\.last-update-check', 'ultra\diagnostics.txt'
+        )
+        $files = @(Get-ChildItem -LiteralPath $src -Recurse -File)
+        if ($DryRun) {
+            Info ("Dry run: в архиве {0} файлов, всё на месте. Файлы НЕ скопированы." -f $files.Count)
+            return
+        }
+        $copied = 0; $skipped = 0
+        foreach ($f in $files) {
+            $rel = $f.FullName.Substring($src.Length).TrimStart('\')
+            if ($preserve -contains $rel) { $skipped++; continue }
+            if ($rel -like 'ultra\backup\*') { $skipped++; continue }
+            if ($f.Name -like '*.log' -or $f.Name -like '*.pid' -or $f.Name -eq '.ultra-lock') { $skipped++; continue }
+            $dst = Join-Path $Root $rel
+            $dstDir = Split-Path -Parent $dst
+            if (-not (Test-Path -LiteralPath $dstDir)) { New-Item -ItemType Directory -Path $dstDir -Force | Out-Null }
+            Copy-Item -LiteralPath $f.FullName -Destination $dst -Force
+            $copied++
+        }
+        Ok ("Обновлено файлов: {0}, сохранено пользовательских: {1}" -f $copied, $skipped)
+
+        # Load the new binaries and the new watchdog code
+        $cur = (Get-ItemProperty -Path $RegPath -Name $RegValue -ErrorAction SilentlyContinue).$RegValue
+        if (-not $cur) { $cur = Get-DefaultStrategy }
+        Install-Strategy -StrategyName $cur -Quiet | Out-Null
+        Stop-Watchdog; Start-Watchdog
+        if (@(Get-VpnTunIndex).Count -gt 0) { Stop-UltraHappSync; Start-UltraHappSync }
+        Ok "Обновление до $($chk.Latest) применено"
+    } finally {
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function Invoke-Diagnose {
@@ -1399,6 +1473,7 @@ function Show-Menu {
         Out-Console ' 12. Настройка на новой машине (setup)' 'White'
         Out-Console ' 13. Собрать пакет диагностики (report)' 'White'
         Out-Console ' 14. Проверить обновления' 'White'
+        Out-Console ' 15. Обновить сборку из релиза (update)' 'White'
         Out-Console '  0. Выход' 'White'
         $choice = Read-Host '  Выберите пункт'
         switch ($choice) {
@@ -1432,6 +1507,7 @@ function Show-Menu {
             '12' { Invoke-Setup }
             '13' { Invoke-Report | Out-Null }
             '14' { Invoke-UpdateCheck | Out-Null }
+            '15' { Invoke-Update }
             '0' { return }
             default { Warn 'Неверный пункт меню' }
         }
@@ -1469,5 +1545,6 @@ switch ($Command) {
     'setup'         { Invoke-Setup }
     'report'        { Invoke-Report }
     'update-check'  { Invoke-UpdateCheck | Out-Null }
+    'update'        { Assert-Admin; Invoke-Update -Yes:$Yes -DryRun:$DryRun -Tag $Strategy }
     'menu'          { Assert-Admin; Show-Menu }
 }
