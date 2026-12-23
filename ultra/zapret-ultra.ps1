@@ -182,9 +182,15 @@ function Get-ZapretStatus {
     } catch { }
     $binPath = ''
     try {
-        $qc = & sc.exe qc $ServiceName 2>$null | Out-String
-        if ($qc -match '(?m)^\s*BINARY_PATH_NAME\s*:\s*(.+)$') { $binPath = $Matches[1].Trim() }
+        $svcObj = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'" -ErrorAction SilentlyContinue
+        if ($svcObj -and $svcObj.PathName) { $binPath = ($svcObj.PathName + '').Trim() }
     } catch { }
+    if (-not $binPath) {
+        try {
+            $qc = & sc.exe qc $ServiceName 2>$null | Out-String
+            if ($qc -match '(?m)^\s*BINARY_PATH_NAME\s*:\s*(.+)$') { $binPath = $Matches[1].Trim() }
+        } catch { }
+    }
     $happ = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -like '*happ-zapret-sync.ps1*' })
     $ultraHappPid = Get-Content -LiteralPath $HappPidFile -ErrorAction SilentlyContinue
@@ -323,6 +329,7 @@ function Install-Strategy {
     for ($attempt = 1; $attempt -le 3; $attempt++) {
         $bat = @(
             '@echo off',
+            'chcp 65001 >nul',
             'sc stop zapret >nul 2>&1',
             'sc delete zapret >nul 2>&1',
             'ping -n 3 127.0.0.1 >nul',
@@ -602,6 +609,7 @@ function Run-WatchdogLoop {
     Info "Watchdog стартовал (PID $PID), interval=${IntervalSec}s, probeEvery=${ProbeEvery}"
     $cycle = 0
     $consecutiveFails = 0
+    $lastRotationFail = [datetime]::MinValue
     $restartTimes = New-Object System.Collections.Generic.List[datetime]
     while ($true) {
         try {
@@ -669,20 +677,27 @@ function Run-WatchdogLoop {
                     $consecutiveFails++
                     Warn "Проверка каналов не прошла ($($probe.Passed)/$($probe.Total)), серия $consecutiveFails"
                     if ($consecutiveFails -ge 2) {
-                        $next = Get-NextStrategy -Current $st.Strategy
-                        if ($next) {
-                            Warn "Переключаюсь на стратегию: $next"
-                            if (Install-Strategy -StrategyName $next -Quiet) {
-                                Start-Sleep -Seconds 2
-                                $p2 = Invoke-Probe -Names $WatchTargetNames -TimeoutSec $TimeoutSec -Retries 0 -Quiet
-                                if ($p2.Score -gt $probe.Score) {
-                                    $state = Get-State
-                                    if ($state) { $state.CurrentStrategy = $next; Save-State $state }
-                                    Ok "Смена стратегии помогла: $next ($($p2.Passed)/$($p2.Total))"
-                                    $consecutiveFails = 0
-                                } else {
-                                    Warn "Новая стратегия не лучше, откатываюсь к $($st.Strategy)"
-                                    Install-Strategy -StrategyName $st.Strategy -Quiet | Out-Null
+                        if ($lastRotationFail -gt (Get-Date).AddMinutes(-10)) {
+                            Write-UltraLog 'Смена стратегии на паузе: прошлая попытка не помогла'
+                            $consecutiveFails = 0
+                        } else {
+                            $next = Get-NextStrategy -Current $st.Strategy
+                            if ($next) {
+                                Warn "Переключаюсь на стратегию: $next"
+                                if (Install-Strategy -StrategyName $next -Quiet) {
+                                    Start-Sleep -Seconds 2
+                                    $p2 = Invoke-Probe -Names $WatchTargetNames -TimeoutSec $TimeoutSec -Retries 0 -Quiet
+                                    if ($p2.Score -gt $probe.Score) {
+                                        $state = Get-State
+                                        if ($state) { $state.CurrentStrategy = $next; Save-State $state }
+                                        Ok "Смена стратегии помогла: $next ($($p2.Passed)/$($p2.Total))"
+                                        $consecutiveFails = 0
+                                    } else {
+                                        Warn "Новая стратегия не лучше, откатываюсь к $($st.Strategy)"
+                                        Install-Strategy -StrategyName $st.Strategy -Quiet | Out-Null
+                                        $lastRotationFail = Get-Date
+                                        $consecutiveFails = 0
+                                    }
                                 }
                             }
                         }
@@ -822,17 +837,31 @@ function Invoke-Restore {
     try {
     $b = Get-Content -LiteralPath $original -Raw -Encoding UTF8 | ConvertFrom-Json
     if (-not $b.BinPath) { throw 'В бэкапе нет BIN_PATH' }
+    $binPath = $b.BinPath
+    if ($binPath.IndexOf($Root, [StringComparison]::OrdinalIgnoreCase) -lt 0) {
+        # Backup from another folder/machine: keep the args, rebase the exe path
+        $rebased = [regex]::Replace($binPath, '^"[^"]*?winws2?\.exe"', ('"' + $ExePath + '"'))
+        if ($rebased -ne $binPath) {
+            Warn 'Бэкап сделан на другой машине/папке - подменяю путь к exe на текущий'
+            $binPath = $rebased
+        } else {
+            Warn 'Не удалось перебазировать путь в бэкапе - будет установлена текущая стратегия'
+            $tgt = if ($b.Strategy) { $b.Strategy } else { Get-DefaultStrategy }
+            if (Resolve-Strategy $tgt) { Install-Strategy -StrategyName $tgt -Quiet | Out-Null; return }
+        }
+    }
     Backup-ServiceConfig -Reason 'before-restore' | Out-Null
     $bat = @(
         '@echo off',
+        'chcp 65001 >nul',
         'sc stop zapret >nul 2>&1',
         'sc delete zapret >nul 2>&1',
         'ping -n 3 127.0.0.1 >nul',
-        ('sc create zapret binPath= "' + ($b.BinPath.Replace('"', '\"')) + '" DisplayName= "zapret" start= auto'),
+        ('sc create zapret binPath= "' + ($binPath.Replace('"', '\"')) + '" DisplayName= "zapret" start= auto'),
         'sc start zapret'
     ) -join "`r`n"
     Invoke-CmdScript -ScriptText $bat -Label 'restore original' | Out-Null
-    if ($b.Strategy) { & reg.exe add $b.RegPath /v $b.RegValue /t REG_SZ /d "$($b.Strategy)" /f > $null 2>&1 }
+    if ($b.Strategy) { & reg.exe add $RegPath /v $RegValue /t REG_SZ /d "$($b.Strategy)" /f > $null 2>&1 }
     Ok ("Восстановлен исходный сервис (стратегия: {0})" -f $(if ($b.Strategy) { $b.Strategy } else { 'не указана' }))
     } finally { Exit-UltraLock }
 }
@@ -1118,7 +1147,10 @@ function Show-Status {
     $hs = if (Test-HappSyncAlive) { 'ULTRA (PID ' + (Get-Content $HappPidFile) + $(if ($wfStale) { ', ФИЛЬТР УСТАРЕЛ' } else { ', фильтр ok' }) + ')' }
           elseif ($st.HappSync) { 'старый (DebounceSec=0)' } else { 'не запущен' }
     Out-Console ('  Happ sync          : ' + $hs) 'Gray'
-    Out-Console ('  Watchdog           : ' + $(if (Test-Path $PidFile) { 'PID ' + (Get-Content $PidFile) } else { 'выключен' })) 'Gray'
+    $wdPid = Get-Content -LiteralPath $PidFile -ErrorAction SilentlyContinue
+    $wdAlive = $false
+    if ($wdPid) { $wdAlive = [bool](Get-Process -Id ([int]$wdPid) -ErrorAction SilentlyContinue) }
+    Out-Console ('  Watchdog           : ' + $(if ($wdAlive) { 'PID ' + $wdPid } else { 'выключен' })) 'Gray'
     if ($state) { Out-Console ('  Автопилот          : ' + $state.CurrentStrategy + ' (' + $state.BestScore + '%) от ' + $state.UpdatedAt) 'Green' }
     $as = (Get-ItemProperty -Path $RunKey -Name $RunName -ErrorAction SilentlyContinue).$RunName
     Out-Console ('  Автозапуск         : ' + $(if ($as) { 'вкл' } else { 'выкл' })) 'Gray'
@@ -1136,7 +1168,7 @@ function Show-Menu {
         Out-Console '  6. Диагностика' 'White'
         Out-Console '  7. Восстановить исходный zapret 2.0.0' 'White'
         Out-Console '  8. Последние строки лога' 'White'
-        Out-Console ('  9. Happ sync: ' + $(if (Test-Path -LiteralPath $HappPidFile) { 'вернуть старый' } else { 'включить ULTRA' })) 'White'
+        Out-Console ('  9. Happ sync: ' + $(if (Test-HappSyncAlive) { 'вернуть старый' } else { 'включить ULTRA' })) 'White'
         Out-Console ' 10. Применить фильтр Happ (перезапуск zapret)' 'White'
         Out-Console ' 11. Автолечение (heal)' 'White'
         Out-Console ' 12. Настройка на новой машине (setup)' 'White'
@@ -1157,7 +1189,8 @@ function Show-Menu {
                 }
             }
             '4' {
-                if (Test-Path -LiteralPath $PidFile) { Stop-Watchdog } else { Start-Watchdog }
+                $wd = Get-Content -LiteralPath $PidFile -ErrorAction SilentlyContinue
+                if ($wd -and (Get-Process -Id ([int]$wd) -ErrorAction SilentlyContinue)) { Stop-Watchdog } else { Start-Watchdog }
             }
             '5' {
                 $as = (Get-ItemProperty -Path $RunKey -Name $RunName -ErrorAction SilentlyContinue).$RunName
@@ -1166,7 +1199,7 @@ function Show-Menu {
             '6' { Invoke-Diagnose }
             '7' { Invoke-Restore }
             '8' { if (Test-Path $LogFile) { Get-Content -LiteralPath $LogFile -Tail 30 } else { Info 'Лог пуст' } }
-            '9' { if (Test-Path -LiteralPath $HappPidFile) { Restore-OldHappSync } else { Start-UltraHappSync } }
+            '9' { if (Test-HappSyncAlive) { Restore-OldHappSync } else { Start-UltraHappSync } }
             '10' { $cur = (Get-ItemProperty -Path $RegPath -Name $RegValue -ErrorAction SilentlyContinue).$RegValue; Install-Strategy -StrategyName $(if ($cur) { $cur } else { Get-DefaultStrategy }) }
             '11' { Invoke-Heal }
             '12' { Invoke-Setup }

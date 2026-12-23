@@ -39,6 +39,9 @@ $WfFile     = Join-Path $ListsDir 'windivert-happ-exclude.wf'
 $LogFile    = Join-Path $UltraDir 'happ-sync.log'
 
 function Write-Log([string]$msg) {
+    if ((Test-Path -LiteralPath $LogFile) -and (Get-Item -LiteralPath $LogFile).Length -gt 1048576) {
+        Move-Item -LiteralPath $LogFile -Destination ($LogFile + '.old') -Force -ErrorAction SilentlyContinue
+    }
     $line = ('[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $msg)
     Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8
 }
