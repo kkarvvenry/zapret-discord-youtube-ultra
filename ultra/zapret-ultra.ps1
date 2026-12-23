@@ -874,6 +874,7 @@ function Invoke-Report {
         $statusText = @(
             '=== ZAPRET ULTRA STATUS SNAPSHOT ===',
             ('Time      : ' + (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')),
+            ('Version   : ' + (Get-LocalVersion)),
             ('Path      : ' + $Root),
             ('OS        : ' + [Environment]::OSVersion.VersionString + ' ' + $env:PROCESSOR_ARCHITECTURE),
             ('PS        : ' + $PSVersionTable.PSVersion),
@@ -1462,6 +1463,7 @@ function Show-Status {
     $st = Get-ZapretStatus
     $state = Get-State
     Out-Console '=== ZAPRET ULTRA: СТАТУС ===' 'Cyan'
+    Out-Console ('  Версия             : ' + (Get-LocalVersion)) 'Gray'
     Out-Console ('  Сервис zapret      : ' + $st.ServiceStatus) $(if ($st.Healthy) {'Green'} else {'Red'})
     Out-Console ('  WinDivert          : ' + $st.WinDivert) 'Gray'
     Out-Console ('  winws2 процесс      : ' + $st.WinwsCount + ' PID ' + $st.WinwsPids) 'Gray'
