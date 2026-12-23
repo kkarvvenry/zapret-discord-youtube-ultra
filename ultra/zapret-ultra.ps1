@@ -13,7 +13,7 @@ param(
     [ValidateSet('status', 'probe', 'autopilot', 'install', 'watchdog', 'watchdog-start',
                  'watchdog-stop', 'diagnose', 'restore', 'menu', 'autostart', 'log',
                  'happ-sync-start', 'happ-sync-stop', 'happ-sync-restore',
-                 'happ-filter-apply', 'heal', 'setup')]
+                 'happ-filter-apply', 'heal', 'setup', 'report')]
     [string]$Command = 'menu',
     [string]$Strategy,
     [int]$Timeout = 4,
@@ -854,6 +854,53 @@ function Set-Autostart {
 # ---------------------------------------------------------------------------
 # Diagnostics
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Support bundle: everything needed to debug a problem, in one zip
+# ---------------------------------------------------------------------------
+function Invoke-Report {
+    $stamp = (Get-Date).ToString('yyyyMMdd-HHmmss')
+    $work = Join-Path $env:TEMP ('zapret-report-' + $stamp)
+    New-Item -ItemType Directory -Path $work -Force | Out-Null
+    try {
+        $st = Get-ZapretStatus
+        $statusText = @(
+            '=== ZAPRET ULTRA STATUS SNAPSHOT ===',
+            ('Time      : ' + (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')),
+            ('Path      : ' + $Root),
+            ('OS        : ' + [Environment]::OSVersion.VersionString + ' ' + $env:PROCESSOR_ARCHITECTURE),
+            ('PS        : ' + $PSVersionTable.PSVersion),
+            ('Service   : ' + $st.ServiceStatus),
+            ('WinDivert : ' + $st.WinDivert),
+            ('winws2    : ' + $st.WinwsCount + ' (' + $st.WinwsPids + ')'),
+            ('Strategy  : ' + $st.Strategy),
+            ('BinPath   : ' + $st.BinPath),
+            ('Happ sync : ' + $(if (Test-HappSyncAlive) { 'ULTRA pid ' + (Get-Content $HappPidFile) } elseif ($st.HappSync) { 'legacy' } else { 'off' })),
+            ('Happ TUN  : ' + $(if (@(Get-HappTunIndex).Count) { @(Get-HappTunIndex) -join ',' } else { 'not active' })),
+            ('Happ wf   : ' + $(if (@(Get-HappWfIndex).Count) { @(Get-HappWfIndex) -join ',' } else { '(none)' })),
+            ('Watchdog  : ' + $(if (Test-Path $PidFile) { 'pid ' + (Get-Content $PidFile) } else { 'off' })),
+            ('Autostart : ' + $(if (Get-AutostartTaskXml) { Get-AutostartMode } else { 'off' }))
+        )
+        $statusText | Set-Content -LiteralPath (Join-Path $work 'status.txt') -Encoding UTF8
+
+        & sc.exe qc $ServiceName 2>&1 | Out-File -LiteralPath (Join-Path $work 'service-config.txt') -Encoding UTF8
+        Get-StrategyList | ForEach-Object { $_.BaseName } | Set-Content -LiteralPath (Join-Path $work 'strategies.txt') -Encoding UTF8
+
+        if (Test-Path -LiteralPath $LogFile) { Get-Content -LiteralPath $LogFile -Tail 400 | Set-Content -LiteralPath (Join-Path $work 'ultra.log.tail') -Encoding UTF8 }
+        $hsLog = Join-Path $UltraDir 'happ-sync.log'
+        if (Test-Path -LiteralPath $hsLog) { Get-Content -LiteralPath $hsLog -Tail 200 | Set-Content -LiteralPath (Join-Path $work 'happ-sync.log.tail') -Encoding UTF8 }
+
+        try { Invoke-Diagnose | Out-Null } catch { }
+        if (Test-Path -LiteralPath $DiagFile) { Copy-Item -LiteralPath $DiagFile -Destination (Join-Path $work 'diagnostics.txt') -Force }
+
+        $zipOut = Join-Path $UltraDir ('report-' + $stamp + '.zip')
+        Compress-Archive -Path (Join-Path $work '*') -DestinationPath $zipOut -Force
+        Ok "Пакет диагностики: $zipOut"
+        return $zipOut
+    } finally {
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Invoke-Diagnose {
     $lines = New-Object System.Collections.Generic.List[string]
     function Add([string]$s, [string]$tag = '') { $lines.Add(('{0} {1}' -f $tag, $s)) }
@@ -1291,6 +1338,7 @@ function Show-Menu {
         Out-Console ' 10. Применить фильтр Happ (перезапуск zapret)' 'White'
         Out-Console ' 11. Автолечение (heal)' 'White'
         Out-Console ' 12. Настройка на новой машине (setup)' 'White'
+        Out-Console ' 13. Собрать пакет диагностики (report)' 'White'
         Out-Console '  0. Выход' 'White'
         $choice = Read-Host '  Выберите пункт'
         switch ($choice) {
@@ -1322,6 +1370,7 @@ function Show-Menu {
             '10' { $cur = (Get-ItemProperty -Path $RegPath -Name $RegValue -ErrorAction SilentlyContinue).$RegValue; Install-Strategy -StrategyName $(if ($cur) { $cur } else { Get-DefaultStrategy }) }
             '11' { Invoke-Heal }
             '12' { Invoke-Setup }
+            '13' { Invoke-Report | Out-Null }
             '0' { return }
             default { Warn 'Неверный пункт меню' }
         }
@@ -1357,5 +1406,6 @@ switch ($Command) {
     }
     'heal'          { Invoke-Heal }
     'setup'         { Invoke-Setup }
+    'report'        { Invoke-Report }
     'menu'          { Assert-Admin; Show-Menu }
 }

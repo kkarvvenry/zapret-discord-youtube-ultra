@@ -4,6 +4,7 @@ ultra/*.pid
 ultra/.ultra-lock
 ultra/.happ-ifidx-applied
 ultra/diagnostics.txt
+ultra/report-*.zip
 ultra/state.json
 ultra/backup/service-*.json
 ultra/backup/original-service.json
