@@ -1002,7 +1002,15 @@ function Invoke-Update {
             Info ("Dry run: в архиве {0} файлов, всё на месте. Файлы НЕ скопированы." -f $files.Count)
             return
         }
+        # Stop the service first: winws2.exe locks bin\*.dll (e.g. cygwin1.dll)
+        Info 'Останавливаю службу для замены файлов...'
+        & sc.exe stop $ServiceName > $null 2>&1
+        for ($i = 0; $i -lt 20; $i++) {
+            if (-not (Get-Process winws2,winws -ErrorAction SilentlyContinue)) { break }
+            Start-Sleep -Milliseconds 500
+        }
         $copied = 0; $skipped = 0
+        $failed = New-Object System.Collections.Generic.List[string]
         foreach ($f in $files) {
             $rel = $f.FullName.Substring($src.Length).TrimStart('\')
             if ($preserve -contains $rel) { $skipped++; continue }
@@ -1011,10 +1019,15 @@ function Invoke-Update {
             $dst = Join-Path $Root $rel
             $dstDir = Split-Path -Parent $dst
             if (-not (Test-Path -LiteralPath $dstDir)) { New-Item -ItemType Directory -Path $dstDir -Force | Out-Null }
-            Copy-Item -LiteralPath $f.FullName -Destination $dst -Force
-            $copied++
+            try {
+                Copy-Item -LiteralPath $f.FullName -Destination $dst -Force -ErrorAction Stop
+                $copied++
+            } catch {
+                $failed.Add($rel) | Out-Null
+            }
         }
         Ok ("Обновлено файлов: {0}, сохранено пользовательских: {1}" -f $copied, $skipped)
+        if ($failed.Count -gt 0) { Warn ("Не удалось заменить: {0}" -f ($failed -join ', ')) }
 
         # Load the new binaries and the new watchdog code
         $cur = (Get-ItemProperty -Path $RegPath -Name $RegValue -ErrorAction SilentlyContinue).$RegValue
