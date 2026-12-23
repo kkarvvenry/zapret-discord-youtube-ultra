@@ -13,6 +13,7 @@ lists/windivert-happ-exclude.wf
 lists/ipset-exclude-user.txt
 lists/ipset-exclude-user.txt.happ
 lists/ipset-exclude-user.txt.happ.coarse-backup
+lists/ipset-exclude-user.txt.happ.seen
 utils/happ-zapret-sync.log
 
 # Windows / editor leftovers

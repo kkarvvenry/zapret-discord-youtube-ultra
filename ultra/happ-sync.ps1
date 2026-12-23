@@ -66,7 +66,7 @@ function Test-PrivateIp([string]$ip) {
 
 function Get-HappEndpoints {
     $xray = @(Get-CimInstance Win32_Process -Filter "Name='xray.exe'" -ErrorAction SilentlyContinue)
-    if ($xray.Count -eq 0) { return [PSCustomObject]@{ Ips = @(); Handshaking = $false } }
+    if ($xray.Count -eq 0) { return [PSCustomObject]@{ Ips = @(); Running = $false } }
     # Prefer the Happ install, fall back to any xray-core so IP learning
     # survives Happ updates / new install locations
     $happOnly = @($xray | Where-Object { $_.ExecutablePath -like '*FlyFrogLLC\Happ*' })
@@ -90,7 +90,7 @@ function Get-HappEndpoints {
             if ($a -notmatch '^0\.0\.0\.0$|^::$' -and -not (Test-PrivateIp $a)) { $ips.Add($a) }
         }
     }
-    return [PSCustomObject]@{ Ips = @($ips | Sort-Object -Unique); Handshaking = $false }
+    return [PSCustomObject]@{ Ips = @($ips | Sort-Object -Unique); Running = ($procPids.Count -gt 0) }
 }
 
 function Get-VpnIfIdx {
@@ -209,6 +209,34 @@ while ($true) {
             $happSaved = @($happSaved + $newEntries | Sort-Object -Unique)
             [IO.File]::WriteAllText($HappFile, ($happSaved -join "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
             Write-Log ("Learned Happ node(s): {0}" -f ($newEntries -join ', '))
+        }
+
+        # Prune learned nodes not seen for 30 days (only while xray runs:
+        # absence then means the node is gone, not that the VPN is off)
+        if ($ep.Running) {
+            $seenFile = Join-Path $ListsDir 'ipset-exclude-user.txt.happ.seen'
+            $seen = @{}
+            if (Test-Path -LiteralPath $seenFile) {
+                try {
+                    (Get-Content -LiteralPath $seenFile -Raw | ConvertFrom-Json).PSObject.Properties |
+                        ForEach-Object { $seen[$_.Name] = [string]$_.Value }
+                } catch { }
+            }
+            $now = (Get-Date).ToString('yyyy-MM-ddTHH:mm:ss')
+            foreach ($ip in $ep.Ips) {
+                $cidr = if ($ip -match ':') { "$ip/128" } else { "$ip/32" }
+                $seen[$cidr] = $now
+            }
+            $cutoff = (Get-Date).AddDays(-30).ToString('yyyy-MM-ddTHH:mm:ss')
+            $stale = @($happSaved | Where-Object { $seen.ContainsKey($_) -and $seen[$_] -lt $cutoff })
+            if ($stale.Count -gt 0) {
+                $happSaved = @($happSaved | Where-Object { $stale -notcontains $_ })
+                [IO.File]::WriteAllText($HappFile, ($happSaved -join "`r`n"), (New-Object System.Text.UTF8Encoding($false)))
+                Write-Log ("Pruned stale Happ node(s): {0}" -f ($stale -join ', '))
+            }
+            $clean = @{}
+            foreach ($cidr in $happSaved) { if ($seen.ContainsKey($cidr)) { $clean[$cidr] = $seen[$cidr] } }
+            ($clean | ConvertTo-Json -Compress) | Set-Content -LiteralPath $seenFile -Encoding ASCII
         }
 
         $combined = @($manual + $coarse + $happSaved | Sort-Object -Unique)

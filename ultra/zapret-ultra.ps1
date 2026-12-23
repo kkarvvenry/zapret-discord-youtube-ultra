@@ -614,6 +614,7 @@ function Run-WatchdogLoop {
     $cycle = 0
     $consecutiveFails = 0
     $lastRotationFail = [datetime]::MinValue
+    $lastBinFix = [datetime]::MinValue
     $restartTimes = New-Object System.Collections.Generic.List[datetime]
     while ($true) {
         try {
@@ -626,6 +627,15 @@ function Run-WatchdogLoop {
                 continue
             }
             $st = Get-ZapretStatus
+            if ($st.BinPath -and $st.BinPath.IndexOf($Root, [StringComparison]::OrdinalIgnoreCase) -lt 0 -and
+                $lastBinFix -lt (Get-Date).AddMinutes(-10)) {
+                # The service runs a winws2 from another folder (copied/moved install)
+                Warn ("Служба zapret указывает на чужой путь - переустанавливаю стратегию")
+                $cur = if ($st.Strategy) { $st.Strategy } else { Get-DefaultStrategy }
+                Install-Strategy -StrategyName $cur -Quiet | Out-Null
+                $lastBinFix = Get-Date
+                $st = Get-ZapretStatus
+            }
             $happReload = Get-HappRecentReload
             $tunActive = Test-HappTunActive
             if ($tunActive) {
@@ -934,7 +944,7 @@ function Start-UltraHappSync {
     $arg = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $NewHappSync + '"'
     $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $arg -WindowStyle Hidden -PassThru
     Set-Content -LiteralPath $HappPidFile -Value $p.Id -Encoding ASCII
-    Ok "Улучшенный Happ sync запущен (PID $($p.Id)), точные /32, debounce 10с"
+    Ok "Улучшенный Happ sync запущен (PID $($p.Id)), точные /32"
 }
 
 function Stop-UltraHappSync {
