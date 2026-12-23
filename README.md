@@ -38,7 +38,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File ultra\zapret-ultra.ps1 menu
 в перехват `zapret`, поэтому можно одновременно сидеть с Happ VPN и пользоваться обходом.
 
 `ultra\happ-sync.ps1` исключает на уровне WinDivert-фильтра:
-- интерфейс TUN Happ (`ifIdx != <индекс happ-xray>`) — весь трафик через VPN не перехватывается;
+- интерфейсы TUN любых VPN (`ifIdx != <индекс>`) — Happ, xray, WireGuard, OpenVPN, Tailscale и т.п.; весь трафик через VPN не перехватывается;
 - подсети нод `xray.exe` (с протуханием записей старше 30 дней);
 - ручные исключения из `lists\ipset-exclude-user.txt.manual`.
 

@@ -499,8 +499,8 @@ function Invoke-Autopilot {
     foreach ($f in $all) { if ($candidates.BaseName -notcontains $f.BaseName) { $candidates += $f } }
     $candidates = @($candidates | Select-Object -First $MaxStrategies)
 
-    if (Test-HappTunActive) {
-        Warn 'Happ TUN активен: WinDivert исключает его ifIdx, поэтому зонд измеряет VPN, а не стратегию. Для честного автопилота отключите Happ.'
+    if (Test-VpnTunActive) {
+        Warn 'VPN TUN активен: WinDivert исключает его ifIdx, поэтому зонд измеряет VPN, а не стратегию. Для честного автопилота отключите VPN.'
     }
     Info "Автопилот: проверяем $($candidates.Count) стратегий по $($CoreTargetNames.Count) целям..."
     $records = New-Object System.Collections.Generic.List[object]
@@ -581,13 +581,11 @@ function Test-BasicConnectivity {
     return $false
 }
 
-function Test-HappTunActive {
-    # When the Happ TUN is up, WinDivert excludes its ifIdx, so zapret does
+function Test-VpnTunActive {
+    # When a VPN TUN is up, WinDivert excludes its ifIdx, so zapret does
     # not affect traffic through the VPN. Probe failures then mean VPN/network
     # trouble, NOT a bad desync strategy - rotating strategies would be useless.
-    @(Get-NetAdapter -ErrorAction SilentlyContinue |
-        Where-Object { $_.Status -eq 'Up' -and
-                       ($_.IfDesc -like '*Happ Tunnel*' -or $_.Name -like 'happ-xray*') }).Count -gt 0
+    return (@(Get-VpnTunIndex).Count -gt 0)
 }
 
 function Get-HappRecentReload {
@@ -674,7 +672,7 @@ function Run-WatchdogLoop {
                 $st = Get-ZapretStatus
             }
             $happReload = Get-HappRecentReload
-            $tunActive = Test-HappTunActive
+            $tunActive = Test-VpnTunActive
             if ($tunActive) {
                 try { Repair-HappSync -Quiet }
                 catch { Write-UltraLog ('Happ sync repair error: ' + $_.Exception.Message) }
@@ -682,10 +680,10 @@ function Run-WatchdogLoop {
 
             if (-not $st.Healthy) {
                 if ($tunActive) {
-                    # Never rotate or reinstall strategies while Happ TUN is up:
+                    # Never rotate or reinstall strategies while VPN TUN is up:
                     # the VPN is excluded at WinDivert, so service issues are not
                     # caused by the desync strategy. Only try a plain start.
-                    Warn "zapret нездоров при активном Happ TUN, пробую только запуск сервиса..."
+                    Warn "zapret нездоров при активном VPN TUN, пробую только запуск сервиса..."
                     & sc.exe start $ServiceName > $null 2>&1
                     $restartTimes.Add((Get-Date))
                     Start-Sleep -Seconds $IntervalSec
@@ -883,7 +881,7 @@ function Invoke-Report {
             ('Strategy  : ' + $st.Strategy),
             ('BinPath   : ' + $st.BinPath),
             ('Happ sync : ' + $(if (Test-HappSyncAlive) { 'ULTRA pid ' + (Get-Content $HappPidFile) } elseif ($st.HappSync) { 'legacy' } else { 'off' })),
-            ('Happ TUN  : ' + $(if (@(Get-HappTunIndex).Count) { @(Get-HappTunIndex) -join ',' } else { 'not active' })),
+            ('VPN TUN  : ' + $(if (@(Get-VpnTunIndex).Count) { @(Get-VpnTunIndex) -join ',' } else { 'not active' })),
             ('Happ wf   : ' + $(if (@(Get-HappWfIndex).Count) { @(Get-HappWfIndex) -join ',' } else { '(none)' })),
             ('Watchdog  : ' + $(if (Test-Path $PidFile) { 'pid ' + (Get-Content $PidFile) } else { 'off' })),
             ('Autostart : ' + $(if (Get-AutostartTaskXml) { Get-AutostartMode } else { 'off' }))
@@ -997,8 +995,8 @@ function Invoke-Diagnose {
     Add ('PowerShell           : ' + $PSVersionTable.PSVersion)
     Add ('Service BinPath      : ' + $(if ($st.BinPath) { $st.BinPath } else { '(none)' }))
     Add ('BinPath matches root : ' + $(if (-not $st.BinPath -or $st.BinPath.IndexOf($Root, [StringComparison]::OrdinalIgnoreCase) -ge 0) { 'OK' } else { 'MISMATCH (переустанови стратегию)' }))
-    $tunI = @(Get-HappTunIndex); $wfI = @(Get-HappWfIndex)
-    Add ('Happ TUN ifIdx       : ' + $(if ($tunI.Count) { $tunI -join ',' } else { 'not active' }))
+    $tunI = @(Get-VpnTunIndex); $wfI = @(Get-HappWfIndex)
+    Add ('VPN TUN ifIdx       : ' + $(if ($tunI.Count) { $tunI -join ',' } else { 'not active' }))
     Add ('Happ filter ifIdx    : ' + $(if ($wfI.Count) { $wfI -join ',' } else { '(none)' }))
     $taskXml = Get-AutostartTaskXml
     $autoMode = Get-AutostartMode
@@ -1138,10 +1136,15 @@ function Restore-OldHappSync {
 # ---------------------------------------------------------------------------
 # Happ sync self-healing (used by watchdog)
 # ---------------------------------------------------------------------------
-function Get-HappTunIndex {
+function Get-VpnTunIndex {
+    # Any active VPN/TUN interface: excluding it from WinDivert keeps the DPI
+    # bypass from desyncing (and breaking) encrypted VPN traffic. Happ, xray,
+    # WireGuard, OpenVPN, Tailscale, ZeroTier and friends are covered; plain
+    # virtual Ethernet adapters (Radmin, Hyper-V) are intentionally not.
     @(Get-NetAdapter -ErrorAction SilentlyContinue |
         Where-Object { $_.Status -eq 'Up' -and
-                       ($_.IfDesc -like '*Happ Tunnel*' -or $_.Name -like 'happ-xray*') } |
+                       ($_.IfDesc -match 'Happ|Tunnel|WireGuard|Wintun|OpenVPN|TAP-Windows|Tailscale|ZeroTier|Proton|NordLynx|Mullvad' -or
+                        $_.Name   -match '^(happ|wg|tun|tap|utun|tailscale|zerotier)') } |
         ForEach-Object { $_.InterfaceIndex } | Sort-Object -Unique)
 }
 
@@ -1164,7 +1167,7 @@ function Repair-HappSync {
     # exclusion filter can go stale (old TUN ifIdx), which makes zapret
     # desync the VPN traffic and breaks every TLS connection.
     param([switch]$Quiet)
-    $tunIdx = @(Get-HappTunIndex)
+    $tunIdx = @(Get-VpnTunIndex)
     if ($tunIdx.Count -eq 0) { return }
     if (-not (Test-HappSyncAlive)) {
         Write-UltraLog 'Happ sync: процесс не найден, перезапуск'
@@ -1234,7 +1237,7 @@ function Invoke-Heal {
     }
 
     # 2. Happ layer: sync process + filter freshness
-    $tunIdx = @(Get-HappTunIndex)
+    $tunIdx = @(Get-VpnTunIndex)
     if ($tunIdx.Count -gt 0) {
         $aliveBefore = Test-HappSyncAlive
         $wfBefore = (@(Get-HappWfIndex) -join ',')
@@ -1246,7 +1249,7 @@ function Invoke-Heal {
         if ($missing.Count -eq 0) { Ok ("Happ sync: OK (TUN ifIdx={0})" -f ($tunIdx -join ',')) }
         else { Err ('Happ sync: фильтр не содержит ifIdx ' + ($missing -join ',')) }
     } else {
-        Info 'Happ TUN не активен - слой Happ пропущен'
+        Info 'VPN TUN не активен - слой VPN пропущен'
     }
 
     # 3. DNS
@@ -1263,7 +1266,7 @@ function Invoke-Heal {
         Ok ("Каналы: {0}/{1} OK" -f $probe.Passed, $probe.Total)
     } else {
         $issues.Add("каналы $($probe.Passed)/$($probe.Total)")
-        if (-not (Test-HappTunActive) -and (Test-BasicConnectivity)) {
+        if (-not (Test-VpnTunActive) -and (Test-BasicConnectivity)) {
             $next = Get-NextStrategy -Current $st.Strategy
             if ($next) {
                 Warn "Каналы не проходят - пробую стратегию '$next'"
@@ -1281,11 +1284,11 @@ function Invoke-Heal {
                     }
                 }
             } else { Warn 'Нет альтернативных стратегий для перебора' }
-        } elseif (-not (Test-HappTunActive)) {
+        } elseif (-not (Test-VpnTunActive)) {
             Warn 'Нет базового интернета - смену стратегии пропускаю'
             $issues.Add('нет базового интернета')
         } else {
-            Warn 'Happ TUN активен - сбои каналов через VPN, стратегии не трогаю'
+            Warn 'VPN TUN активен - сбои каналов через VPN, стратегии не трогаю'
         }
     }
 
@@ -1328,7 +1331,7 @@ function Invoke-Setup {
     }
 
     # 2. Happ layer only if Happ is present
-    if (@(Get-HappTunIndex).Count -gt 0 -or (Get-Process Happ,xray -ErrorAction SilentlyContinue)) {
+    if (@(Get-VpnTunIndex).Count -gt 0 -or (Get-Process Happ,xray -ErrorAction SilentlyContinue)) {
         if (-not (Test-HappSyncAlive)) { Start-UltraHappSync }
     } else {
         Info 'Happ не обнаружен - слой VPN пропущен'
@@ -1337,8 +1340,8 @@ function Invoke-Setup {
     # 3. Channels: autopilot only when the result is meaningful (no VPN TUN)
     $p = Invoke-Probe -Names $CoreTargetNames -TimeoutSec $TimeoutSec -Retries 0 -Quiet
     if ($p.Score -lt 100) {
-        if (Test-HappTunActive) {
-            Warn ("Каналы {0}/{1}, но активен Happ TUN - автопилот недостоверен, отключи VPN и запусти autopilot" -f $p.Passed, $p.Total)
+        if (Test-VpnTunActive) {
+            Warn ("Каналы {0}/{1}, но активен VPN TUN - автопилот недостоверен, отключи VPN и запусти autopilot" -f $p.Passed, $p.Total)
         } else {
             Warn ("Каналы {0}/{1} - запускаю автопилот" -f $p.Passed, $p.Total)
             Invoke-Autopilot | Out-Null
@@ -1364,7 +1367,7 @@ function Show-Status {
     Out-Console ('  WinDivert          : ' + $st.WinDivert) 'Gray'
     Out-Console ('  winws2 процесс      : ' + $st.WinwsCount + ' PID ' + $st.WinwsPids) 'Gray'
     Out-Console ('  Стратегия          : ' + $(if ($st.Strategy) { $st.Strategy } else { '(none)' })) 'Yellow'
-    $tunIdx = @(Get-HappTunIndex); $wfIdx = @(Get-HappWfIndex)
+    $tunIdx = @(Get-VpnTunIndex); $wfIdx = @(Get-HappWfIndex)
     $wfStale = ($tunIdx.Count -gt 0 -and @($tunIdx | Where-Object { $wfIdx -notcontains $_ }).Count -gt 0)
     $hs = if (Test-HappSyncAlive) { 'ULTRA (PID ' + (Get-Content $HappPidFile) + $(if ($wfStale) { ', ФИЛЬТР УСТАРЕЛ' } else { ', фильтр ok' }) + ')' }
           elseif ($st.HappSync) { 'старый (DebounceSec=0)' } else { 'не запущен' }

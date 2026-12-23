@@ -100,7 +100,8 @@ function Get-VpnIfIdx {
     # touching VPN packets.
     @(Get-NetAdapter -ErrorAction SilentlyContinue |
         Where-Object { $_.Status -eq 'Up' -and
-                       ($_.IfDesc -like '*Happ Tunnel*' -or $_.Name -like 'happ-xray*') } |
+                       ($_.IfDesc -match 'Happ|Tunnel|WireGuard|Wintun|OpenVPN|TAP-Windows|Tailscale|ZeroTier|Proton|NordLynx|Mullvad' -or
+                        $_.Name   -match '^(happ|wg|tun|tap|utun|tailscale|zerotier)') } |
         ForEach-Object { $_.InterfaceIndex } | Sort-Object -Unique)
 }
 
