@@ -876,6 +876,16 @@ function Invoke-Diagnose {
     $tsOk = (& netsh.exe interface tcp show global | Out-String) -match 'timestamps\s*:\s*enabled'
     Add ('TCP timestamps       : ' + $(if ($tsOk) { 'OK' } else { 'DISABLED' }))
     Add ('WinDivert64.sys      : ' + $(if (Test-Path (Join-Path $BinDir 'WinDivert64.sys')) { 'OK' } else { 'MISSING' }))
+    $missingRefs = 0
+    foreach ($bat in Get-ChildItem -LiteralPath $Root -Filter '*.bat' -File | Where-Object { $_.Name -notlike 'service*' }) {
+        $c = Get-Content $bat.FullName -Raw
+        foreach ($m in [regex]::Matches($c, '[\\/]?([\w\.\-\(\) ]+\.(lua|txt|bin|wf))')) {
+            $ref = $m.Groups[1].Value.Trim()
+            if ($ref -match '^winws') { continue }
+            if (-not ((Test-Path (Join-Path $LuaDir $ref)) -or (Test-Path (Join-Path $ListsDir $ref)) -or (Test-Path (Join-Path $BinDir $ref)))) { $missingRefs++ }
+        }
+    }
+    Add ('Strategy file refs   : ' + $(if ($missingRefs -eq 0) { 'OK' } else { "$missingRefs MISSING (неполный архив?)" }))
     $hosts = Join-Path $env:WINDIR 'System32\drivers\etc\hosts'
     Add ('Hosts youtube entry  : ' + $(if ((Select-String -LiteralPath $hosts -Pattern 'youtube\.com|youtu\.be' -Quiet -ErrorAction SilentlyContinue)) { 'FOUND (may break YouTube)' } else { 'OK' }))
     Add ('Cyrillic path        : ' + $(if ($Root -match '[а-яА-ЯёЁ]') { 'YES (move to ASCII path)' } else { 'OK' }))
