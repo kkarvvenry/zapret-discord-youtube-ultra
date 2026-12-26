@@ -124,7 +124,13 @@ function New-WinDivertExclusion([string[]]$cidrs) {
     #   * IPv6 /128            -> ipv6.DstAddr != X and ipv6.SrcAddr != X
     $coarse = New-Object System.Collections.Generic.List[object]
     $exact  = New-Object System.Collections.Generic.List[string]
-    foreach ($entry in ($cidrs | Sort-Object -Unique)) {
+    # Preserve caller priority order (current xray endpoints first), dedup only.
+    $seenEntries = @{}
+    $uniqueCidrs = @()
+    foreach ($c in $cidrs) {
+        if (-not $seenEntries.ContainsKey($c)) { $seenEntries[$c] = $true; $uniqueCidrs += $c }
+    }
+    foreach ($entry in $uniqueCidrs) {
         if ($entry -notmatch '^([^/]+)/(\d+)$') { continue }
         $ipText = $Matches[1]; $prefix = [int]$Matches[2]
         try {
@@ -292,7 +298,10 @@ while ($true) {
         $userOut = (@('# Manual exclusions - edit ipset-exclude-user.txt.manual') + $combined) -join "`r`n"
         [IO.File]::WriteAllText($UserFile, $userOut, (New-Object System.Text.UTF8Encoding($false)))
 
-        $wfCidrs = @($coarse + $happSaved + $manual | Sort-Object -Unique)
+        # Priority order for the WF filter budget: currently connected xray
+        # endpoints first, so their SrcAddr exclusions survive the 69-line cap.
+        $epCidrs = @($ep.Ips | ForEach-Object { if ($_ -match ':') { "$_/128" } else { "$_/32" } })
+        $wfCidrs = @($epCidrs + $coarse + $manual + $happSaved)
         $tunIdx = @(Get-VpnIfIdx)
         $exclusions = New-Object System.Collections.Generic.List[string]
         foreach ($idx in $tunIdx) { $exclusions.Add("ifIdx != $idx") }
