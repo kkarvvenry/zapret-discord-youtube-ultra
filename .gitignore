@@ -1,5 +1,6 @@
 # Generated / runtime files of ZAPRET ULTRA
 ultra/*.log
+ultra/*.log.old
 ultra/*.pid
 ultra/.ultra-lock
 ultra/.happ-ifidx-applied

@@ -240,6 +240,13 @@ function Backup-ServiceConfig {
     }
     $stamp = (Get-Date).ToString('yyyyMMdd-HHmmss')
     $snapshot | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $BackupDir "service-$stamp.json") -Encoding UTF8
+    # Keep only the newest 20 snapshots: a watchdog rotation storm once
+    # created hundreds of these files within days.
+    $snaps = @(Get-ChildItem -LiteralPath $BackupDir -Filter 'service-*.json' -File |
+        Sort-Object LastWriteTime -Descending)
+    if ($snaps.Count -gt 20) {
+        $snaps | Select-Object -Skip 20 | Remove-Item -Force -ErrorAction SilentlyContinue
+    }
     return $snapshot
 }
 
@@ -644,6 +651,7 @@ function Run-WatchdogLoop {
     $cycle = 0
     $consecutiveFails = 0
     $lastRotationFail = [datetime]::MinValue
+    $lastUnhealthyRotation = [datetime]::MinValue
     $lastBinFix = [datetime]::MinValue
     $restartTimes = New-Object System.Collections.Generic.List[datetime]
     while ($true) {
@@ -681,6 +689,7 @@ function Run-WatchdogLoop {
             }
 
             if (-not $st.Healthy) {
+                while ($restartTimes.Count -gt 0 -and $restartTimes[0] -lt (Get-Date).AddMinutes(-5)) { $restartTimes.RemoveAt(0) }
                 if ($tunActive) {
                     # Never rotate or reinstall strategies while VPN TUN is up:
                     # the VPN is excluded at WinDivert, so service issues are not
@@ -695,8 +704,14 @@ function Run-WatchdogLoop {
                     Warn 'Сервис перезапускается sync-скриптом Happ, пропускаю цикл'
                 } else {
                     $recent = @($restartTimes | Where-Object { $_ -gt (Get-Date).AddMinutes(-5) }).Count
-                    if ($recent -ge 3) {
+                    if ($recent -ge 3 -and $lastUnhealthyRotation -le (Get-Date).AddMinutes(-30)) {
+                        # Cooldown: if no strategy rises at all (e.g. filter/driver
+                        # problem), rotating every ~2 minutes only churns the
+                        # service and floods ultra\backup with snapshots. After a
+                        # rotation, wait 30 minutes before trying the next one;
+                        # meanwhile the else-branch does plain restarts only.
                         Err 'Слишком много рестартов за 5 минут - пробую сменить стратегию'
+                        $lastUnhealthyRotation = Get-Date
                         $restartTimes.Clear()
                         $next = Get-NextStrategy -Current $st.Strategy
                         if ($next) { Install-Strategy -StrategyName $next -Quiet | Out-Null }
