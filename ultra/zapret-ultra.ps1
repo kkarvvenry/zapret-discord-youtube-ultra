@@ -1463,9 +1463,9 @@ function Invoke-Setup {
         }
     }
 
-    # 4. Watchdog + autostart
+    # 4. Watchdog + autostart (preserve SYSTEM boot mode if already set)
     if (-not (Test-Path -LiteralPath $PidFile)) { Start-Watchdog }
-    Set-Autostart -Mode 'on'
+    Set-Autostart -Mode $(if ((Get-AutostartMode) -eq 'system') { 'system' } else { 'on' })
 
     # 5. Final verification
     Invoke-Heal
