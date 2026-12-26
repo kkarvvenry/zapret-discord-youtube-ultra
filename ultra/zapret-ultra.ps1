@@ -652,6 +652,7 @@ function Run-WatchdogLoop {
     $consecutiveFails = 0
     $lastRotationFail = [datetime]::MinValue
     $lastUnhealthyRotation = [datetime]::MinValue
+    $lastTunStartAttempt = [datetime]::MinValue
     $lastBinFix = [datetime]::MinValue
     $restartTimes = New-Object System.Collections.Generic.List[datetime]
     while ($true) {
@@ -693,9 +694,13 @@ function Run-WatchdogLoop {
                 if ($tunActive) {
                     # Never rotate or reinstall strategies while VPN TUN is up:
                     # the VPN is excluded at WinDivert, so service issues are not
-                    # caused by the desync strategy. Only try a plain start.
-                    Warn "zapret нездоров при активном VPN TUN, пробую только запуск сервиса..."
-                    & sc.exe start $ServiceName > $null 2>&1
+                    # caused by the desync strategy. Only try a plain start, and
+                    # throttle attempts/log lines to once per 2 minutes.
+                    if ($lastTunStartAttempt -le (Get-Date).AddSeconds(-120)) {
+                        $lastTunStartAttempt = Get-Date
+                        Warn "zapret нездоров при активном VPN TUN, пробую только запуск сервиса..."
+                        & sc.exe start $ServiceName > $null 2>&1
+                    }
                     $restartTimes.Add((Get-Date))
                     Start-Sleep -Seconds $IntervalSec
                     continue
