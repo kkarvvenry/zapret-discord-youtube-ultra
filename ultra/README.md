@@ -2,6 +2,7 @@
 
 Надстройка над `zapret-discord-youtube 2.0.0` (`bin\winws2.exe` + `lua\zapret-antidpi.lua`).
 Не ломает совместимость со штатным `service.bat` и штатными `.bat`-стратегиями.
+Версия надстройки — файл `VERSION` в корне (сейчас `2.0.6-ultra`; `status` показывает её же).
 
 ## Запуск
 
@@ -30,7 +31,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File ultra\zapret-ultra.ps1 diagn
 | `probe` | Зонд 8 целей (Discord / YouTube / Google) через `curl.exe` |
 | `install -Strategy "имя"` | Ставит стратегию с бэкапом конфига сервиса в `ultra\backup\` |
 | `autopilot` | Перебирает стратегии и выбирает лучшую по доступности и задержке |
-| `watchdog-start` / `watchdog-stop` | Самолечение сервиса, при повторных сбоях — смена стратегии с откатом |
+| `watchdog-start` / `watchdog-stop` | Самолечение сервиса, при повторных сбоях — смена стратегии с откатом; если служба мёртва на всех стратегиях — ротация не чаще раза в 30 мин |
 | `autostart -Strategy on\|off\|system` | Автозапуск watchdog: `on` — задача при входе с правами администратора, `system` — задача от SYSTEM при загрузке (работает до входа), `off` — выключить |
 | `diagnose` | Диагностика окружения |
 | `heal` | Разово найти и вылечить проблемы: сервис (+recovery в Windows), Happ sync/фильтр, DNS, каналы; при необходимости сменить стратегию с откатом |
@@ -61,16 +62,23 @@ powershell -NoProfile -ExecutionPolicy Bypass -File ultra\zapret-ultra.ps1 diagn
   исключить `xray.exe` по PID невозможно (`WinDivertOpen` → err=87).
 * `--ipset-exclude` в Lua убирает только десинхронизацию, но пакеты всё равно
   попадают в очередь WinDivert и могут теряться при рестарте сервиса.
-* Happ работает через TUN-адаптер `happ-xray`. Исключив сам интерфейс на уровне
+* VPN работает через TUN-адаптер (`happ-xray` и т.п.). Исключив сам интерфейс на уровне
   WinDivert-фильтра, мы гарантируем, что трафик VPN вообще не попадёт в перехват `zapret`.
+  Исключаются TUN любых VPN — Happ, WireGuard, OpenVPN, Tailscale, ZeroTier и др.
+  (определяются по описанию и имени адаптера).
 
 Решение: `ultra\happ-sync.ps1` каждые 15 с обновляет
 `lists\windivert-happ-exclude.wf`, который `Install-Strategy` автоматически подключает
 через `--wf-raw-filter=@"..\lists\windivert-happ-exclude.wf"`. В файл входят:
 
-1. `ifIdx != <индекс happ-xray>` — **весь трафик через TUN Happ вообще не перехватывается**;
+1. `ifIdx != <индекс TUN-адаптера>` — **весь трафик через VPN-TUN вообще не перехватывается**;
 2. подсети нод Happ (обученные по `xray.exe`);
 3. ручные исключения из `lists\ipset-exclude-user.txt.manual`.
+
+Размер фильтра ограничен лимитом WinDivert (переполнение = `err=87`, и `winws2` не стартует):
+генератор держит не более 69 тестовых строк с приоритетом coarse-подсетей и исходящих
+(`DstAddr`) исключений; лишние входящие точных IP остаются только в Lua-списке
+`ipset-exclude-user.txt`, где десинк для них всё равно пропускается.
 
 `happ-sync.ps1` **никогда не перезапускает zapret сам**. Если индекс TUN изменился,
 применить новый фильтр можно вручную: `happ-filter-apply`
@@ -99,7 +107,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File ultra\zapret-ultra.ps1 diagn
 * `ultra\zapret-ultra.ps1` — оркестратор / панель / watchdog / автопилот.
 * `ultra\happ-sync.ps1`, `ultra\happ-sync.pid`, `ultra\happ-sync.log` — обучение исключений.
 * `ultra\state.json` — результаты автопилота.
-* `ultra\backup\` — бэкапы конфига сервиса и исходного `happ-zapret-sync.ps1`.
+* `ultra\backup\` — бэкапы конфига сервиса (хранятся последние 20 `service-*.json`) и исходного `happ-zapret-sync.ps1`.
 * `lists\windivert-happ-exclude.wf` — текущий WinDivert-фильтр исключений.
 * `lists\ipset-exclude-user.txt` — итоговый Lua-список исключений (генерируется автоматически).
   Ручные записи добавляйте в `lists\ipset-exclude-user.txt.manual`.
