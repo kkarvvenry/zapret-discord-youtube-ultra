@@ -176,9 +176,57 @@ function New-WinDivertExclusion([string[]]$cidrs) {
         }
         if (-not $covered) { $exactFiltered.Add($e) }
     }
+    # Group exact IPv4s sharing a /24 (>=3 nodes) into one range test pair,
+    # e.g. (ip.DstAddr < a.b.c.0 or ip.DstAddr > a.b.c.255) for both directions.
+    $exactIpList = @($exactFiltered | ForEach-Object {
+        if ($_ -match '^ip\.(?:DstAddr|SrcAddr) != (\d+\.\d+\.\d+\.\d+)$') { $Matches[1] }
+    } | Sort-Object -Unique)
+    $by24 = @{}
+    foreach ($ip in $exactIpList) {
+        $net = ($ip -split '\.')[0..2] -join '.'
+        if (-not $by24.ContainsKey($net)) { $by24[$net] = @() }
+        $by24[$net] += $ip
+    }
+    $groupParts = New-Object System.Collections.Generic.List[string]
+    $groupedIps = @()
+    foreach ($net in $by24.Keys) {
+        if ($by24[$net].Count -ge 3) {
+            $groupParts.Add("(ip.DstAddr < $net.0 or ip.DstAddr > $net.255)")
+            $groupParts.Add("(ip.SrcAddr < $net.0 or ip.SrcAddr > $net.255)")
+            $groupedIps += $by24[$net]
+        }
+    }
+    $remainingExact = @()
+    foreach ($e in $exactFiltered) {
+        $skip = $false
+        if ($e -match '^ip\.(?:DstAddr|SrcAddr) != (\d+\.\d+\.\d+\.\d+)$' -and $groupedIps -contains $Matches[1]) { $skip = $true }
+        if (-not $skip) { $remainingExact += $e }
+    }
+    # WinDivertOpen rejects overlong combined filters (err=87 -> winws2 exit 87),
+    # which left the zapret service constantly stopped once enough Happ nodes
+    # were learned. Emit tests in priority order and cap the line count:
+    # coarse subnets (both dirs), grouped ranges, exact DstAddr, exact SrcAddr.
+    # Dropped exact lines stay in the Lua ipset-exclude list, so those nodes
+    # are still skipped by desync; they only lose WinDivert-queue protection.
+    $ordered = New-Object System.Collections.Generic.List[string]
+    foreach ($c in $coarse) { $ordered.Add($c.Dst) }
+    foreach ($c in $coarse) { $ordered.Add($c.Src) }
+    foreach ($p in $groupParts) { $ordered.Add($p) }
+    foreach ($e in $remainingExact) { if ($e -match '\.DstAddr') { $ordered.Add($e) } }
+    foreach ($e in $remainingExact) { if ($e -match '\.SrcAddr') { $ordered.Add($e) } }
     $parts = New-Object System.Collections.Generic.List[string]
-    foreach ($c in $coarse) { $parts.Add($c.Dst); $parts.Add($c.Src) }
-    foreach ($e in $exactFiltered) { $parts.Add($e) }
+    $dropped = 0
+    foreach ($p in $ordered) {
+        if ($parts.Count -ge 69) { $dropped++; continue }
+        $parts.Add($p)
+    }
+    if ($dropped -gt 0) {
+        $now = Get-Date
+        if (-not $script:LastFilterBudgetLog -or ($now - $script:LastFilterBudgetLog).TotalMinutes -ge 60) {
+            $script:LastFilterBudgetLog = $now
+            Write-Log ("WinDivert filter line budget hit: {0} exact exclusion line(s) kept only in Lua ipset list" -f $dropped)
+        }
+    }
     if ($parts.Count -eq 0) { return 'ip.DstAddr != 255.255.255.255' }
     return ($parts -join "`r`nand ")
 }
@@ -250,7 +298,9 @@ while ($true) {
         foreach ($idx in $tunIdx) { $exclusions.Add("ifIdx != $idx") }
         $exclusions.Add((New-WinDivertExclusion $wfCidrs))
         $wfText = $exclusions -join "`r`nand "
-        $hash = (Get-FileHash -InputStream ([IO.MemoryStream]::new([Text.Encoding]::ASCII.GetBytes($wfText))) -Algorithm SHA256).Hash
+        $sha256 = [Security.Cryptography.SHA256]::Create()
+        try { $hash = ([BitConverter]::ToString($sha256.ComputeHash([Text.Encoding]::ASCII.GetBytes($wfText))) -replace '-', '') }
+        finally { $sha256.Dispose() }
         if ($hash -ne $lastWfHash) {
             $tmp = $WfFile + '.tmp'
             [IO.File]::WriteAllText($tmp, $wfText, (New-Object System.Text.UTF8Encoding($false)))
