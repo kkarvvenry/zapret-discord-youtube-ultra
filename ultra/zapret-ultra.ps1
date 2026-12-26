@@ -1187,6 +1187,9 @@ function Invoke-Restore {
     Invoke-CmdScript -ScriptText $bat -Label 'restore original' | Out-Null
     if ($b.Strategy) { & reg.exe add $RegPath /v $RegValue /t REG_SZ /d "$($b.Strategy)" /f > $null 2>&1 }
     Ok ("Восстановлен исходный сервис (стратегия: {0})" -f $(if ($b.Strategy) { $b.Strategy } else { 'не указана' }))
+    if (Test-VpnTunActive) {
+        Warn 'Активен VPN TUN, а исходная служба НЕ содержит Happ-исключение (--wf-raw-filter): трафик через VPN перехватывается обходом и может ломаться/таймаутиться (проверено: зонд падает почти полностью). Вернуть защиту: happ-filter-apply (переустановит текущую стратегию уже с фильтром).'
+    }
     } finally { Exit-UltraLock }
 }
 

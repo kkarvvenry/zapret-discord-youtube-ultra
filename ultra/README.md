@@ -39,7 +39,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File ultra\zapret-ultra.ps1 diagn
 | `report` | Собрать пакет диагностики одним zip: статус, конфиг службы, стратегии, хвосты логов, `diagnose` |
 | `update-check` | Сравнить локальную `VERSION` с последним релизом на GitHub (watchdog делает это раз в сутки сам) |
 | `update` | Обновиться из последнего релиза: скачать архив, накатить файлы, сохранив пользовательские списки/state/бэкапы, перезапустить службу и watchdog (`-DryRun` — только проверка, `-Yes` — без подтверждения) |
-| `restore` | Откат к исходному сервису из `ultra\backup\original-service.json` |
+| `restore` | Откат к исходному сервису из `ultra\backup\original-service.json` (внимание: исходная служба не содержит Happ-исключение; при активном VPN TUN после отката примените `happ-filter-apply`) |
 | `log` | Последние строки `ultra\ultra.log` |
 | `happ-sync-start` / `stop` / `restore` | Управление заменой `utils\happ-zapret-sync.ps1` |
 | `happ-filter-apply` | Переустановить текущую стратегию с актуальным фильтром Happ |
