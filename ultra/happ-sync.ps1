@@ -210,27 +210,35 @@ function New-WinDivertExclusion([string[]]$cidrs) {
     }
     # WinDivertOpen rejects overlong combined filters (err=87 -> winws2 exit 87),
     # which left the zapret service constantly stopped once enough Happ nodes
-    # were learned. Emit tests in priority order and cap the line count:
-    # coarse subnets (both dirs), grouped ranges, exact DstAddr, exact SrcAddr.
-    # Dropped exact lines stay in the Lua ipset-exclude list, so those nodes
-    # are still skipped by desync; they only lose WinDivert-queue protection.
+    # were learned. The limit is on compiled filter size, and coarse packet[]
+    # tests cost far more bytecode than exact ip.DstAddr tests (measured: 34
+    # coarse lines alone exceed it, while 26 coarse + 43 exact lines fit).
+    # Emit tests in priority/value order and cap the WEIGHTED cost instead of
+    # the line count: coarse=7, grouped range=4, exact=1, cap=210 (plus a hard
+    # 110-line backstop). Order: coarse Dst, exact Dst, range Dst, exact Src,
+    # range Src, coarse Src. Dropped lines stay in the Lua ipset-exclude list,
+    # so those nodes are still skipped by desync; they only lose
+    # WinDivert-queue protection.
     $ordered = New-Object System.Collections.Generic.List[string]
     foreach ($c in $coarse) { $ordered.Add($c.Dst) }
+    foreach ($e in @($remainingExact | Where-Object { $_ -match '\.DstAddr' })) { $ordered.Add($e) }
+    foreach ($p in @($groupParts | Where-Object { $_ -match 'DstAddr' })) { $ordered.Add($p) }
+    foreach ($e in @($remainingExact | Where-Object { $_ -match '\.SrcAddr' })) { $ordered.Add($e) }
+    foreach ($p in @($groupParts | Where-Object { $_ -match 'SrcAddr' })) { $ordered.Add($p) }
     foreach ($c in $coarse) { $ordered.Add($c.Src) }
-    foreach ($p in $groupParts) { $ordered.Add($p) }
-    foreach ($e in $remainingExact) { if ($e -match '\.DstAddr') { $ordered.Add($e) } }
-    foreach ($e in $remainingExact) { if ($e -match '\.SrcAddr') { $ordered.Add($e) } }
     $parts = New-Object System.Collections.Generic.List[string]
     $dropped = 0
+    $cost = 0
     foreach ($p in $ordered) {
-        if ($parts.Count -ge 69) { $dropped++; continue }
-        $parts.Add($p)
+        $w = if ($p -like '(not ip or packet*') { 7 } elseif ($p -match '\.(?:DstAddr|SrcAddr) <') { 4 } else { 1 }
+        if ($cost + $w -gt 210 -or $parts.Count -ge 110) { $dropped++; continue }
+        $parts.Add($p); $cost += $w
     }
     if ($dropped -gt 0) {
         $now = Get-Date
         if (-not $script:LastFilterBudgetLog -or ($now - $script:LastFilterBudgetLog).TotalMinutes -ge 60) {
             $script:LastFilterBudgetLog = $now
-            Write-Log ("WinDivert filter line budget hit: {0} exact exclusion line(s) kept only in Lua ipset list" -f $dropped)
+            Write-Log ("WinDivert filter cost budget hit (cap 210): {0} exclusion line(s) kept only in Lua ipset list" -f $dropped)
         }
     }
     if ($parts.Count -eq 0) { return 'ip.DstAddr != 255.255.255.255' }
