@@ -1085,6 +1085,10 @@ function Invoke-Update {
     }
 }
 
+function Get-AgeDays([string]$ts) {
+    try { return [int]((Get-Date) - [datetime]::Parse($ts)).TotalDays } catch { return -1 }
+}
+
 function Invoke-Diagnose {
     $lines = New-Object System.Collections.Generic.List[string]
     function Add([string]$s, [string]$tag = '') { $lines.Add(('{0} {1}' -f $tag, $s)) }
@@ -1148,7 +1152,8 @@ function Invoke-Diagnose {
     Add '--- Last probe / autopilot state ---'
     $state = Get-State
     if ($state) {
-        Add ('Updated      : ' + $state.UpdatedAt)
+        $age = Get-AgeDays $state.UpdatedAt
+        Add ('Updated      : ' + $state.UpdatedAt + $(if ($age -ge 7) { ' (УСТАРЕЛО ' + $age + ' дн. — запусти autopilot)' } elseif ($age -ge 1) { ' (' + $age + ' дн. назад)' } else { '' }))
         Add ('Winner       : ' + $state.CurrentStrategy + ' (' + $state.BestScore + '%)')
         foreach ($r in @($state.Ranking)) { Add ('  {0,-32} {1}/{2} {3,5}% {4,6}ms' -f $r.Strategy, $r.Passed, $r.Total, $r.Score, $r.AvgMs) }
     } else { Add '(autopilot not run yet)' }
@@ -1510,7 +1515,11 @@ function Show-Status {
     $wdAlive = $false
     if ($wdPid) { $wdAlive = [bool](Get-Process -Id ([int]$wdPid) -ErrorAction SilentlyContinue) }
     Out-Console ('  Watchdog           : ' + $(if ($wdAlive) { 'PID ' + $wdPid } else { 'выключен' })) 'Gray'
-    if ($state) { Out-Console ('  Автопилот          : ' + $state.CurrentStrategy + ' (' + $state.BestScore + '%) от ' + $state.UpdatedAt) 'Green' }
+    if ($state) {
+        $age = Get-AgeDays $state.UpdatedAt
+        $ageTxt = if ($age -ge 7) { ' (устарело ' + $age + ' дн. — запусти autopilot)' } elseif ($age -ge 1) { ' (' + $age + ' дн. назад)' } else { '' }
+        Out-Console ('  Автопилот          : ' + $state.CurrentStrategy + ' (' + $state.BestScore + '%) от ' + $state.UpdatedAt + $ageTxt) $(if ($age -ge 7) { 'Yellow' } else { 'Green' })
+    }
     $autoMode = Get-AutostartMode
     Out-Console ('  Автозапуск         : ' + $(if ($autoMode -eq 'system') { 'вкл (SYSTEM)' } elseif ($autoMode) { 'вкл (при входе)' } else { 'выкл' })) 'Gray'
 }
