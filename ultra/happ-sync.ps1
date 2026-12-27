@@ -183,7 +183,9 @@ function New-WinDivertExclusion([string[]]$cidrs) {
         if (-not $covered) { $exactFiltered.Add($e) }
     }
     # Group exact IPv4s sharing a /24 (>=3 nodes) into one range test pair,
-    # e.g. (ip.DstAddr < a.b.c.0 or ip.DstAddr > a.b.c.255) for both directions.
+    # e.g. (not ip or ip.DstAddr < a.b.c.0 or ip.DstAddr > a.b.c.255) for both
+    # directions. The (not ip or ...) wrapper is required: without it the test
+    # is false for IPv6 packets, silently excluding ALL IPv6 from interception.
     $exactIpList = @($exactFiltered | ForEach-Object {
         if ($_ -match '^ip\.(?:DstAddr|SrcAddr) != (\d+\.\d+\.\d+\.\d+)$') { $Matches[1] }
     } | Sort-Object -Unique)
@@ -197,8 +199,8 @@ function New-WinDivertExclusion([string[]]$cidrs) {
     $groupedIps = @()
     foreach ($net in $by24.Keys) {
         if ($by24[$net].Count -ge 3) {
-            $groupParts.Add("(ip.DstAddr < $net.0 or ip.DstAddr > $net.255)")
-            $groupParts.Add("(ip.SrcAddr < $net.0 or ip.SrcAddr > $net.255)")
+            $groupParts.Add("(not ip or ip.DstAddr < $net.0 or ip.DstAddr > $net.255)")
+            $groupParts.Add("(not ip or ip.SrcAddr < $net.0 or ip.SrcAddr > $net.255)")
             $groupedIps += $by24[$net]
         }
     }
