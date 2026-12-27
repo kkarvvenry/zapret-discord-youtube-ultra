@@ -79,6 +79,16 @@ function Write-UltraLog {
     } catch { }
 }
 
+function Read-MenuLine([string]$Prompt) {
+    # Read-Host ignores redirected stdin and hangs waiting for the console
+    # device; fall back to Console.ReadLine when input is redirected (pipes/tests).
+    if ([Console]::IsInputRedirected) {
+        [Console]::Write($Prompt)
+        return [Console]::ReadLine()
+    }
+    return (Read-Host $Prompt)
+}
+
 function Write-UltraEvent {
     param([string]$Message, [string]$Type = 'Information', [int]$EventId = 1000)
     try {
@@ -989,7 +999,7 @@ function Invoke-Update {
     if (-not $chk.Newer -and -not $Tag) { Ok 'Обновление не требуется'; return }
     if (-not $chk.AssetUrl) { Err 'В последнем релизе нет zip-архива'; return }
     if (-not $Yes) {
-        $ans = Read-Host ("Обновить {0} -> {1}? (Y/N)" -f $chk.Local, $chk.Latest)
+        $ans = Read-MenuLine ("Обновить {0} -> {1}? (Y/N) " -f $chk.Local, $chk.Latest)
         if ($ans -notmatch '^(y|Y|д|Д)') { Info 'Отменено'; return }
     }
 
@@ -1525,14 +1535,15 @@ function Show-Menu {
         Out-Console ' 14. Проверить обновления' 'White'
         Out-Console ' 15. Обновить сборку из релиза (update)' 'White'
         Out-Console '  0. Выход' 'White'
-        $choice = Read-Host '  Выберите пункт'
+        $choice = Read-MenuLine '  Выберите пункт: '
+        if ($null -eq $choice) { break }
         switch ($choice) {
             '1' { Invoke-Probe -Names $CoreTargetNames -TimeoutSec $TimeoutSec -Retries $Retries | Out-Null }
             '2' { Invoke-Autopilot | Out-Null }
             '3' {
                 $list = @(Get-StrategyList)
                 for ($i = 0; $i -lt $list.Count; $i++) { Out-Console ('  {0,2}. {1}' -f ($i + 1), $list[$i].BaseName) 'Gray' }
-                $n = Read-Host '  Номер стратегии (0 = отмена)'
+                $n = Read-MenuLine '  Номер стратегии (0 = отмена): '
                 $idx = 0
                 if ([int]::TryParse($n, [ref]$idx) -and $idx -ge 1 -and $idx -le $list.Count) {
                     Install-Strategy -StrategyName $list[$idx - 1].BaseName
@@ -1561,7 +1572,7 @@ function Show-Menu {
             '0' { return }
             default { Warn 'Неверный пункт меню' }
         }
-        if ($choice -ne '0') { Read-Host '  Нажмите Enter для продолжения' | Out-Null }
+        if ($choice -ne '0') { Read-MenuLine '  Нажмите Enter для продолжения... ' | Out-Null }
     }
 }
 
